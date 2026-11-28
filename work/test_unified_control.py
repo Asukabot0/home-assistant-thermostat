@@ -997,6 +997,18 @@ class LearnedResponseAndReversalTests(unittest.TestCase):
         self.assertEqual(self.learn(local,1300,-0.3,version="v2")["living"]["cool"],
                          {"definition":"v2","rate":0.3,"samples":1,"at":1300})
 
+    def test_home_response_from_another_zone_definition_is_discarded_while_stopped(self):
+        from zone_control import home_headroom
+        from house_policy import POLICY
+        local={"home_response":{"living":{"cool":{"definition":"v1","rate":0.1,"samples":5,"at":700},
+                                          "heat":{"definition":"v2","rate":0.2,"samples":4,"at":600}},
+                                "removed_unit":{"cool":{"definition":"v1","rate":0.1,"samples":5,"at":700}}}}
+        learned=self.learn(local,1000,-0.5,output=False,version="v2")
+        self.assertEqual(learned,{"living":{"heat":{"definition":"v2","rate":0.2,"samples":4,"at":600}}})
+        zone={"measured":24.6,"target":24,"response_trend":None,"recent_trend":None}
+        self.assertFalse(home_headroom(zone,"cool",False,learned.get("living"),POLICY))
+        self.assertEqual(self.learn(local,1300,-0.5,output=False,version="v3"),{})
+
     def test_recent_slope_uses_the_latest_pair_of_five_minute_reports(self):
         from zone_control import recent_slope
         from house_policy import POLICY

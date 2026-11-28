@@ -396,8 +396,20 @@ def home_headroom(home_zone, mode, running, learned, policy=POLICY):
 
 
 def learn_home_response(local, topology, zones, modes, output, readings, live):
-    """Learn how fast each unit moves its own zone from report pairs taken while it ran with real output."""
+    """Learn how fast each unit moves its own zone from report pairs taken while it ran with real output.
+
+    Samples of a unit no longer configured, or taken under another definition of
+    its zone, are discarded at once, also while the unit is stopped.
+    """
     memory = local.setdefault("home_response", {})
+    for room in list(memory):
+        unit = topology["actuators"].get(room)
+        kept = {mode: entry for mode, entry in memory[room].items()
+                if unit is not None and entry.get("definition") == topology["zone_versions"][unit["zone"]]}
+        if kept:
+            memory[room] = kept
+        else:
+            del memory[room]
     for room, unit in topology["actuators"].items():
         mode, zone = modes.get(room), zones.get(unit["zone"])
         if mode not in ACTIVE or not output.get(room) or zone is None or zone["quality"] != "fresh":
@@ -408,10 +420,10 @@ def learn_home_response(local, topology, zones, modes, output, readings, live):
         if (recent is None or recent["from"] < live[room]["adapter"]["last_mode_change"]
                 or since is None or since > recent["from"]):
             continue
-        definition = topology["zone_versions"][unit["zone"]]
         entry = memory.setdefault(room, {}).get(mode)
-        if entry is None or entry.get("definition") != definition:
-            entry = memory[room][mode] = {"definition": definition, "rate": 0.0, "samples": 0, "at": None}
+        if entry is None:
+            entry = memory[room][mode] = {"definition": topology["zone_versions"][unit["zone"]], "rate": 0.0,
+                                          "samples": 0, "at": None}
         if entry["at"] is not None and recent["to"] <= entry["at"]:
             continue
         entry["samples"] += 1
