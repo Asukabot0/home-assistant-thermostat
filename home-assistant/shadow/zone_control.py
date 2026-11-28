@@ -41,6 +41,39 @@ def fit_trend(recent, now, policy):
             "from": recent[0][0], "to": recent[-1][0], "reports": len(recent)}
 
 
+def recent_slope(points, now, policy):
+    """The latest observed change over at least `rapid_report_span_seconds`, regardless of commands.
+
+    Commands reset `trend`, but they do not reset the room: until reports after a
+    command form a trend, the latest pair still shows where the zone is heading.
+    The span admits sensors that report slightly faster than every five minutes.
+    """
+    if not points or now-points[-1][0] > policy["sparse_report_age_seconds"]:
+        return None
+    last = points[-1]
+    earlier = next((p for p in reversed(points[:-1]) if last[0]-p[0] >= policy["rapid_report_span_seconds"]), None)
+    if earlier is None or last[0]-earlier[0] > policy["sparse_trend_window_seconds"]:
+        return None
+    return {"delta": (last[1]-earlier[1])*policy["forecast_seconds"]/(last[0]-earlier[0]),
+            "from": earlier[0], "to": last[0], "reports": 2}
+
+
+def expected_excess(zone, direction):
+    """Projected overshoot past the target in `direction` (heat 1, cool -1) after the forecast window.
+
+    The anchored response is discounted by its uncertainty and the latest
+    observed pair is taken as it is; the more adverse of the two is used, so a
+    protective check keeps a trajectory between commands.
+    """
+    current = direction*(zone["measured"]-zone["target"])
+    estimates = []
+    if response := zone.get("response_trend"):
+        estimates.append(current+direction*response["delta"]-response["uncertainty"])
+    if recent := zone.get("recent_trend"):
+        estimates.append(current+direction*recent["delta"])
+    return max(estimates, default=current)
+
+
 def add_points(row, observation, identity, now, policy):
     if row.get("identity") != identity:
         row.clear()
@@ -301,6 +334,7 @@ def observations(topology, live, inputs, state, actions, paused, now, policy=POL
                       constraints={k: s for k, s in sensors.items() if topology["sensors"][k]["role"] == "constraint"},
                       fusion=fusion, model_trend=modeled["forecast"], model_hold=modeled["hold"])
         result["response_trend"] = response
+        result["recent_trend"] = recent_slope(points, now, policy) if ref["quality"] == "fresh" else None
         out[key] = result
     for room, modes in list(state.get("maintenance", {}).items()):
         home = topology["actuators"].get(room, {}).get("zone")
@@ -795,8 +829,8 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 reasons[room] = "exit_eased_dormant_overrun"
                 continue
         local_prediction = local_zone["response_trend"]
-        expected = (current_excess+direction*local_prediction["delta"]-local_prediction["uncertainty"]
-                    if local_prediction else current_excess)
+        expected = expected_excess(local_zone, direction)
+        overrun = expected > policy["ideal_band"]+TEMP_EPSILON
         high_band = power.get("bands", {}).get("high", {})
         direct = (output[room] and high_band.get("seconds", 0) >= configurations[room].get("overshoot_high_power_seconds", 180)
                   and current_excess >= policy["ideal_band"]-TEMP_EPSILON
@@ -817,6 +851,9 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
         return_after = response_ready(now, local_zone, own, policy["reduction_wait_seconds"])
         if own and quiet and low["since"] > own["proxy_at"]:
             return_after = return_after or now-own["proxy_at"] >= policy["reduction_wait_seconds"]
+        if own and own["purpose"] == "min_run_easing" and overrun:
+            # That easing only bridged the minimum run; a projected overrun stops output once it has passed.
+            return_after = return_after or now-live[room]["adapter"]["last_mode_change"] >= policy["min_run_seconds"]
         if reducing:
             if local_zone["intent"] == "maintain":
                 local_zone["intent"] = "weaken"
@@ -826,13 +863,15 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
             proposed = (bounds[1] if mode == "heat" and setting > bounds[1] else bounds[0]
                         if mode == "cool" and setting < bounds[0] else
                         automatic_setpoint(setting, -direction*policy["ordinary_step"], configurations[room]["soft_limits"][mode]))
+            stop = (blocks_needed or red_risk or redundant or current_excess > policy["ideal_band"]
+                    or assistance_orphaned and help_started)
             if blocks_needed and quiet:
                 candidates.append((0, rank, room, "mode", "off", "energy_off"))
                 reasons[room] = "exit_dormant_opposition"
-            elif output[room] and (eased or proposed is None) and (
-                    blocks_needed or red_risk or redundant or current_excess > policy["ideal_band"]
-                    or assistance_orphaned and help_started):
-                stop_or_ease("exit_after_assistance_ended" if assistance_orphaned else "exit_contrary_or_risky_output")
+            elif output[room] and ((eased or proposed is None) and stop or overrun):
+                # One setpoint step at a time cannot stop a projected overrun past the ideal band.
+                stop_or_ease("exit_after_assistance_ended" if assistance_orphaned else
+                             "exit_contrary_or_risky_output" if stop else "exit_projected_overrun")
             elif output[room] and proposed is not None:
                 candidates.append((1, rank, room, "temperature", proposed, "zone_reduce"))
                 reasons[room] = ("high_power_overrun" if direct else "reduce_at_assistance_limit" if assistance_limited

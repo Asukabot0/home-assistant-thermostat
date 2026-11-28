@@ -26,7 +26,7 @@ COMMAND_FIELDS = "room kind value before sent_at status purpose transaction targ
 SHADOW_FIELDS = "power_evidence_status observed_at power_report_at power_report_w watts low_power_cutoff reversal_low_cutoff low_power_seconds above_low_seconds above_high_seconds power_evidence measured target temperature_report_at temperature_source reported_mode from_setpoint source_fresh outdoor model model_at release_commit policy_revision learning_error"
 SAMPLE_FIELDS = "room tick measured desired reported adapter_mode watts outdoor temp_report quality"
 DECISION_FIELDS += " season zone_model"
-ZONE_FIELDS += " fusion model_trend model_hold"
+ZONE_FIELDS += " fusion model_trend model_hold recent_trend"
 MODEL_FIELDS = ("active ready ready_running used updates settled unscored running_settled sigma sigma_running mae running_mae coverage "
                 "ratio std trusted errors error failover estimated offset pairs model summary")
 NESTED = set((ZONE_FIELDS + " " + ROOM_FIELDS + " " + DECISION_FIELDS + " " + COMMAND_FIELDS + " " + MODEL_FIELDS +

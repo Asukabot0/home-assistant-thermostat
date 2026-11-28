@@ -348,20 +348,30 @@ class UnifiedCycleTests(unittest.TestCase):
         self.assertFalse(strengthened_last([initial]))
 
     def test_first_sparse_report_after_strengthening_can_ease_a_projected_overshoot(self):
-        self.scene(bed=("cool", 23, 24.6, 538))
-        self.run_cycle()
-        self.assertEqual(self.h.calls, [])
-        self.h.update_state(commands=[{
-            "room": "bedroom", "kind": "temperature", "value": 23, "before": ["cool", 24, "auto"],
-            "sent_at": self.h.now+30, "proxy_at": self.h.now+30, "purpose": "zone_strengthen",
-            "status": "proxy_echo", "followup": {}, "control": {"zone": "sleep", "definition": "fixture"}}])
+        # Without the latest pair the first case would hold: the anchored response alone projects 0.3℃.
+        for measured, response, expected, status in (
+                (24.1, -0.5, ("zone_reduce", 24), "reduce_projected_or_neighbor_overrun"),
+                (24.0, -0.6, ("energy_off", "off"), "exit_projected_overrun")):
+            with self.subTest(measured=measured):
+                self.h.journal.unlink(missing_ok=True)
+                self.h.calls.clear()
+                self.h.now = fixture.NOW
+                self.scene(bed=("cool", 23, 24.6, 538))
+                self.run_cycle()
+                self.assertEqual(self.h.calls, [])
+                self.h.update_state(commands=[{
+                    "room": "bedroom", "kind": "temperature", "value": 23, "before": ["cool", 24, "auto"],
+                    "sent_at": self.h.now+30, "proxy_at": self.h.now+30, "purpose": "zone_strengthen",
+                    "status": "proxy_echo", "followup": {}, "control": {"zone": "sleep", "definition": "fixture"}}])
 
-        eased = self.run_cycle(630, bed=24.0)
+                eased = self.run_cycle(630, bed=measured)
 
-        sleep = self.trace()["zones"]["sleep"]
-        self.assertIsNone(sleep["trend"])
-        self.assertAlmostEqual(sleep["response_trend"]["delta"], -0.6)
-        self.assertEqual((eased["commands"][-1]["purpose"], eased["commands"][-1]["value"]), ("zone_reduce", 24))
+                sleep = self.trace()["zones"]["sleep"]
+                self.assertIsNone(sleep["trend"])
+                self.assertAlmostEqual(sleep["response_trend"]["delta"], response, places=2)
+                self.assertEqual((eased["commands"][-1]["purpose"], eased["commands"][-1]["value"]), expected)
+                last = next(x.kwargs for x in reversed(self.audit.call_args_list) if x.args == ("cycle",) and "rooms" in x.kwargs)
+                self.assertEqual(last["rooms"]["bedroom"]["status"], status)
 
     def test_comfort_overrun_at_weakest_setting_still_respects_minimum_runtime(self):
         self.scene(bed=("cool", 26, 23.0, 538))
@@ -715,6 +725,25 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
         return next(x.kwargs["assessment"] for x in reversed(self.audit.call_args_list)
                     if x.args==("cycle",) and "assessment" in x.kwargs)
 
+    def status(self, room):
+        return next(x.kwargs for x in reversed(self.audit.call_args_list)
+                    if x.args==("cycle",) and "rooms" in x.kwargs)["rooms"][room]["status"]
+
+    def test_projected_overrun_within_minimum_run_eases_then_stops_when_it_passes(self):
+        self.scene(bed=("off",24,24.0,8),lounge=("cool",24,24.5,740),study=("off",24,24.0,8))
+        self.h.live["living"]["adapter"]["last_mode_change"]=self.h.now-400
+        self.run_cycle(bed=24.0,lounge=24.5,study=24.0)
+        self.assertEqual(self.h.calls,[])
+
+        eased=self.run_cycle(300,lounge=24.1)
+        self.assertEqual((eased["commands"][-1]["purpose"],eased["commands"][-1]["value"]),("min_run_easing",26))
+
+        self.run_cycle(20,cache=("bedroom","living","study"))
+        self.assertEqual(len(self.h.calls),1)
+        stopped=self.run_cycle(200,cache=("bedroom","living","study"))
+        self.assertEqual((stopped["commands"][-1]["purpose"],stopped["commands"][-1]["value"]),("energy_off","off"))
+        self.assertEqual(self.status("living"),"exit_projected_overrun")
+
     def test_bedroom_and_study_are_isolated_from_each_other_while_connected_through_lounge(self):
         # Study needs cooling, bedroom is cool near the opposite boundary, lounge is comfortable.
         # Because sleep and office have no direct link, bedroom neither assists office nor blocks study via peer_risk.
@@ -866,6 +895,20 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
         self.assertEqual(steady_learning.learning_active(session,"study",virtual,100,lock_group="study"),1)
         legacy_session={"start":1,"holds":{"living_study":"fixture"},"manual_holds":{},"isolated_rooms":[]}
         self.assertIsNone(steady_learning.learning_active(legacy_session,"study",virtual,100,lock_group=fallback_groups["study"]))
+
+
+class RecentSlopeTests(unittest.TestCase):
+    def test_recent_slope_uses_the_latest_pair_of_five_minute_reports(self):
+        from zone_control import recent_slope
+        from house_policy import POLICY
+        # Lounge reports of 2026-11-29 02:17:30, 02:22:26 and 02:27:24 (+08).
+        points=[[0,24.8],[296,24.9],[594,24.5]]
+        slope=recent_slope(points,640,POLICY)
+        self.assertEqual((slope["from"],slope["to"]),(296,594))
+        self.assertAlmostEqual(slope["delta"],-0.4*600/298)
+        self.assertIsNone(recent_slope([[0,24.8],[200,24.9]],210,POLICY))
+        self.assertIsNone(recent_slope(points,594+POLICY["sparse_report_age_seconds"]+1,POLICY))
+        self.assertIsNone(recent_slope([[0,24.8],[2000,24.5]],2010,POLICY))
 
 
 
