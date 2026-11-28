@@ -11,6 +11,8 @@ import zone_model
 
 
 DIRECTION = {"heat": 1, "cool": -1}
+HOME_RESPONSE_MIN_SAMPLES = 3
+HOME_RESPONSE_ALPHA = 0.2
 
 
 def trend(points, after, now, policy, *, anchored=False):
@@ -374,6 +376,55 @@ def allows_assistance(home_zone, mode):
             and home_zone["qualified"] and home_zone["direction"] == mode)
 
 
+def home_headroom(home_zone, mode, running, learned, policy=POLICY):
+    """Whether helping another zone keeps the unit's own zone from being driven past its target.
+
+    A unit already in `mode` is judged on its zone's projected trajectory over
+    the forecast window. A start commits to the minimum run time, so a stopped
+    unit is judged on the response learned from its own earlier runs, and may
+    not start to help while that response is still unknown.
+    """
+    direction = DIRECTION[mode]
+    if running:
+        return expected_excess(home_zone, direction) <= TEMP_EPSILON
+    entry = (learned or {}).get(mode)
+    if not entry or entry["samples"] < HOME_RESPONSE_MIN_SAMPLES:
+        return False
+    impact = max(0.0, entry["rate"])*policy["min_run_seconds"]/policy["forecast_seconds"]
+    return direction*(home_zone["measured"]-home_zone["target"])+impact <= TEMP_EPSILON
+
+
+def learn_home_response(local, topology, zones, modes, output, readings, live):
+    """Learn how fast each unit moves its own zone from report pairs taken while it ran with real output."""
+    memory = local.setdefault("home_response", {})
+    for room, unit in topology["actuators"].items():
+        mode, zone = modes.get(room), zones.get(unit["zone"])
+        if mode not in ACTIVE or not output.get(room) or zone is None or zone["quality"] != "fresh":
+            continue
+        recent = zone.get("recent_trend")
+        since = (((readings.get(room) or {}).get("power_evidence") or {}).get("bands", {})
+                 .get("above_low", {}).get("since"))
+        if (recent is None or recent["from"] < live[room]["adapter"]["last_mode_change"]
+                or since is None or since > recent["from"]):
+            continue
+        definition = topology["zone_versions"][unit["zone"]]
+        entry = memory.setdefault(room, {}).get(mode)
+        if entry is None or entry.get("definition") != definition:
+            entry = memory[room][mode] = {"definition": definition, "rate": 0.0, "samples": 0, "at": None}
+        if entry["at"] is not None and recent["to"] <= entry["at"]:
+            continue
+        entry["samples"] += 1
+        alpha = max(1/entry["samples"], HOME_RESPONSE_ALPHA)
+        entry["rate"] = round(entry["rate"]+alpha*(DIRECTION[mode]*recent["delta"]-entry["rate"]), 4)
+        entry["at"] = recent["to"]
+    return memory
+
+
+def public_home_response(memory):
+    return [{"unit": room, "mode": mode, "rate": entry["rate"], "samples": entry["samples"], "at": entry["at"]}
+            for room, modes in sorted(memory.items()) for mode, entry in sorted(modes.items())]
+
+
 def peer_risk(room, zone_key, mode, zones, topology, policy, learned=None):
     direction = DIRECTION[mode]
     limits = []
@@ -672,10 +723,13 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                  and (orphan_hold or units[a["room"]]["lock_group"] in state["holds"])
                  for zone in units[a["room"]]["influences"]}
     control_ready = ready if control_ready is None else control_ready
+    response = learn_home_response(local, topology, zones, modes, output, readings, live)
     feasible = {key: [r for r in sorted(connected) if control_ready.get(r) and key in units[r]["influences"] and key not in uncertain
                        and zones[units[r]["zone"]]["quality"] == "fresh" and not zones[units[r]["zone"]]["paused"]
                        and (units[r]["zone"] == key or allows_assistance(
                            zones[units[r]["zone"]], zones[key]["direction"])
+                           and home_headroom(zones[units[r]["zone"]], zones[key]["direction"],
+                                             modes[r] == zones[key]["direction"], response.get(r), policy)
                            and not zone_model.negligible(gated, r, zones[key]["direction"], key))
                        and zones[key]["direction"] in live[r]["adapter"]["modes"]
                        and not any(x["reason"] != "peer_near_boundary"
@@ -704,7 +758,8 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                  environment=environment, season=local.get("season"), owner=owner, demand_order=demands, feasible=feasible, output_evidence=output,
                  risks={}, equipment={}, observations_after={}, action_scopes=scopes, energy_scores=energy_scores,
                  recent_effects=list(local.get("effects", {}).values())[-8:], uncertain_zones=sorted(uncertain),
-                 handoff=handoff, conflict=contest, yielding_blocks=blocked, elected=elected, zone_model=model_summary)
+                 handoff=handoff, conflict=contest, yielding_blocks=blocked, elected=elected, zone_model=model_summary,
+                 home_response=public_home_response(response))
     for key in demands:
         if key != owner:
             zones[key].update(intent="limited", reason="unconfirmed_influencing_equipment" if key in uncertain else
@@ -841,11 +896,13 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                      and abs(local_prediction["delta"])+local_prediction["uncertainty"] <= policy["minimum_progress_c"]
                      and any(output[p] and p != room and modes[p] == mode and units[p]["zone"] == home for p in output))
         helped, help_started = assistance_run(room, home, mode, setting, actions)
+        home_needs = local_zone["qualified"] and local_zone["direction"] == mode
+        # Help is withdrawn as soon as this unit may no longer help, whoever owns
+        # the allocation; the run itself ends unless the home zone needs this mode.
+        lost_help = helped is not None and room not in feasible.get(helped, ())
         assistance_limited = helped is not None and current_excess >= policy["tracking_band"] - TEMP_EPSILON
-        # Help for another zone ends with that zone's ownership unless the home zone needs this mode itself.
-        assistance_orphaned = (helped is not None and owner != helped
-                               and not (local_zone["qualified"] and local_zone["direction"] == mode))
-        reducing = (direct or red_risk or assistance_limited or assistance_orphaned
+        assistance_orphaned = helped is not None and (owner != helped or lost_help) and not home_needs
+        reducing = (direct or red_risk or assistance_limited or assistance_orphaned or lost_help
                     or expected > policy["tracking_band"]+TEMP_EPSILON or blocks_needed or redundant)
         low = power.get("bands", {}).get("low", {})
         return_after = response_ready(now, local_zone, own, policy["reduction_wait_seconds"])
@@ -874,7 +931,8 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                              "exit_contrary_or_risky_output" if stop else "exit_projected_overrun")
             elif output[room] and proposed is not None:
                 candidates.append((1, rank, room, "temperature", proposed, "zone_reduce"))
-                reasons[room] = ("high_power_overrun" if direct else "reduce_at_assistance_limit" if assistance_limited
+                reasons[room] = ("high_power_overrun" if direct else
+                                 "reduce_at_assistance_limit" if assistance_limited or lost_help and not assistance_orphaned
                                  else "reduce_after_assistance_ended" if assistance_orphaned
                                  else "reduce_projected_or_neighbor_overrun")
             else:

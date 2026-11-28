@@ -59,6 +59,11 @@ class UnifiedCycleTests(unittest.TestCase):
         return next(x.kwargs["assessment"] for x in reversed(self.audit.call_args_list)
                     if x.args==("cycle",) and "assessment" in x.kwargs)
 
+    def learned_response(self, room, mode, rate, samples=3):
+        zone = self.topology["actuators"][room]["zone"]
+        return {room: {mode: {"definition": self.topology["zone_versions"][zone], "rate": rate,
+                              "samples": samples, "at": 0}}}
+
     def test_one_sided_recovery_keeps_previously_effective_setting_near_target(self):
         self.scene()
         self.run_cycle(bed=23.4)
@@ -206,7 +211,8 @@ class UnifiedCycleTests(unittest.TestCase):
                 bedroom = self.h.live["bedroom"]
                 signature = bedroom["signature"]
                 bedroom["signature"] = (*signature[:4], 23, *signature[5:])
-                self.h.update_state(manual_holds={"living": "fixture", "study": "fixture"})
+                self.h.update_state(manual_holds={"living": "fixture", "study": "fixture"},
+                                    closed_loop={"home_response": self.learned_response("bedroom", "cool", 0.1)})
 
                 started = self.qualify()
                 self.assertEqual([(a["room"], a["value"], a["purpose"]) for a in started["commands"]],
@@ -729,6 +735,51 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
         return next(x.kwargs for x in reversed(self.audit.call_args_list)
                     if x.args==("cycle",) and "rooms" in x.kwargs)["rooms"][room]["status"]
 
+    def reset(self):
+        self.h.journal.unlink(missing_ok=True)
+        self.h.calls.clear()
+        self.h.now=fixture.NOW
+
+    def test_assistance_is_withdrawn_before_it_drives_the_home_zone_past_its_target(self):
+        # 2026-11-29 02:28 (+08): the living unit was strengthened for the office while
+        # the lounge was already falling, then ran on at its own setting into 23.1℃.
+        self.scene(bed=("off",24,24.0,8),lounge=("cool",24,25.0,740),study=("off",24,25.4,8))
+        self.h.update_state(manual_holds={"study":"fixture"})
+        assisted=self.qualify(bed=24.0,lounge=25.0,study=25.4)
+        trace=self.trace()
+        self.assertEqual(trace["owner"],"office")
+        self.assertEqual(trace["feasible"]["office"],["living"])
+        self.assertEqual([(a["room"],a["purpose"],a["value"],a["control"]["zone"]) for a in assisted["commands"]],
+                         [("living","zone_strengthen",23,"office")])
+
+        withdrawn=self.run_cycle(600,bed=24.0,lounge=24.4,study=25.3)
+        trace=self.trace()
+        self.assertTrue(trace["zones"]["lounge"]["qualified"])
+        self.assertAlmostEqual(trace["zones"]["lounge"]["recent_trend"]["delta"],-0.6)
+        self.assertEqual(trace["feasible"]["office"],[])
+        self.assertEqual((withdrawn["commands"][-1]["purpose"],withdrawn["commands"][-1]["value"]),("zone_reduce",24))
+        self.assertEqual(self.status("living"),"reduce_at_assistance_limit")
+
+        stopped=self.run_cycle(300,bed=24.0,lounge=24.0,study=25.3)
+        self.assertEqual((stopped["commands"][-1]["purpose"],stopped["commands"][-1]["value"]),("energy_off","off"))
+        self.assertEqual(self.status("living"),"exit_projected_overrun")
+        self.assertFalse(any(a["room"]=="living" and a["value"]==22 for a in stopped["commands"]))
+
+    def test_stopped_unit_helps_another_zone_only_with_a_learned_home_response(self):
+        # 2026-11-29 01:18 (+08): the living unit started for the office while the lounge needed 0.5℃.
+        for rate, zone in ((None,"lounge"),(0.9,"lounge"),(0.1,"office")):
+            with self.subTest(rate=rate):
+                self.reset()
+                self.scene(bed=("off",24,24.0,8),lounge=("off",24,24.5,8),study=("off",24,25.4,8))
+                learned={"living":{"cool":{"definition":self.topology["zone_versions"]["lounge"],"rate":rate,
+                                           "samples":3,"at":0}}} if rate is not None else {}
+                self.h.update_state(manual_holds={"study":"fixture"},closed_loop={"home_response":learned})
+                started=self.qualify(bed=24.0,lounge=24.5,study=25.4)
+                trace=self.trace()
+                self.assertEqual("living" in trace["feasible"]["office"],zone=="office")
+                self.assertEqual([(a["room"],a["purpose"],a["value"],a["control"]["zone"]) for a in started["commands"]],
+                                 [("living","energy_start","cool",zone)])
+
     def test_projected_overrun_within_minimum_run_eases_then_stops_when_it_passes(self):
         self.scene(bed=("off",24,24.0,8),lounge=("cool",24,24.5,740),study=("off",24,24.0,8))
         self.h.live["living"]["adapter"]["last_mode_change"]=self.h.now-400
@@ -897,7 +948,29 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
         self.assertIsNone(steady_learning.learning_active(legacy_session,"study",virtual,100,lock_group=fallback_groups["study"]))
 
 
-class RecentSlopeTests(unittest.TestCase):
+class LearnedResponseTests(unittest.TestCase):
+    topology={"actuators":{"living":{"zone":"lounge"}},"zone_versions":{"lounge":"v1"}}
+
+    def learn(self, local, to, delta, *, output=True, since=100, changed=0, version="v1"):
+        from zone_control import learn_home_response
+        topology=dict(self.topology,zone_versions={"lounge":version})
+        zones={"lounge":{"quality":"fresh","recent_trend":{"delta":delta,"from":to-300,"to":to,"reports":2}}}
+        readings={"living":{"power_evidence":{"bands":{"above_low":{"since":since}}}}}
+        live={"living":{"adapter":{"last_mode_change":changed}}}
+        return learn_home_response(local,topology,zones,{"living":"cool"},{"living":output},readings,live)
+
+    def test_home_response_learns_once_per_report_while_the_unit_runs(self):
+        local={}
+        self.assertEqual(self.learn(local,700,-0.8)["living"]["cool"],{"definition":"v1","rate":0.8,"samples":1,"at":700})
+        self.learn(local,700,-0.2)
+        self.assertEqual(local["home_response"]["living"]["cool"]["samples"],1)
+        self.assertEqual(self.learn(local,1000,-0.6)["living"]["cool"]["rate"],0.7)
+        for kwargs in ({"output":False},{"since":1100},{"changed":1100}):
+            with self.subTest(**kwargs):
+                self.assertEqual(self.learn(local,1300,-2.0,**kwargs)["living"]["cool"]["samples"],2)
+        self.assertEqual(self.learn(local,1300,-0.3,version="v2")["living"]["cool"],
+                         {"definition":"v2","rate":0.3,"samples":1,"at":1300})
+
     def test_recent_slope_uses_the_latest_pair_of_five_minute_reports(self):
         from zone_control import recent_slope
         from house_policy import POLICY
@@ -909,6 +982,19 @@ class RecentSlopeTests(unittest.TestCase):
         self.assertIsNone(recent_slope([[0,24.8],[200,24.9]],210,POLICY))
         self.assertIsNone(recent_slope(points,594+POLICY["sparse_report_age_seconds"]+1,POLICY))
         self.assertIsNone(recent_slope([[0,24.8],[2000,24.5]],2010,POLICY))
+
+    def test_home_headroom_uses_trajectory_when_running_and_learned_response_when_stopped(self):
+        from zone_control import home_headroom
+        from house_policy import POLICY
+        zone={"measured":24.5,"target":24,"response_trend":None,"recent_trend":{"delta":-0.4}}
+        self.assertTrue(home_headroom(zone,"cool",True,None,POLICY))
+        self.assertFalse(home_headroom(dict(zone,recent_trend={"delta":-0.8}),"cool",True,None,POLICY))
+        learned=lambda rate, samples=3: {"cool":{"rate":rate,"samples":samples}}
+        self.assertFalse(home_headroom(zone,"cool",False,None,POLICY))
+        self.assertFalse(home_headroom(zone,"cool",False,learned(0.1,2),POLICY))
+        self.assertTrue(home_headroom(zone,"cool",False,learned(0.3),POLICY))
+        self.assertFalse(home_headroom(zone,"cool",False,learned(0.4),POLICY))
+        self.assertFalse(home_headroom(dict(zone,measured=23.5),"heat",False,learned(0.4),POLICY))
 
 
 

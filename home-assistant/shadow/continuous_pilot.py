@@ -637,7 +637,7 @@ def display_progress(message, details, trace, selection=None):
         return
     control = {key: trace.get(key) for key in ("topology", "definition", "zones", "environment", "season", "need", "owner",
                                                "lead", "risks", "candidates", "rejections", "pending_rooms", "unmet", "handoff", "conflict", "yielding_blocks", "elected",
-                                               "zone_model")}
+                                               "zone_model", "home_response")}
     control.update(at=time(), selected=selection)
     publish(message, details, control=control)
 
