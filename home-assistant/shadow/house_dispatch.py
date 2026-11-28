@@ -162,8 +162,12 @@ def final_gate(candidate, now, live, readings, connected, state, configurations,
             or now - parked["off_at"] < policy["min_off_seconds"]
             or last - max(since, parked["off_at"]) < policy["min_off_seconds"]):
         return "等待本机停机时间和独立低耗证据"
-    if parked["mode"] != value and now - parked["started_at"] < policy["reversal_run_seconds"]:
-        return "等待本机冷热换向保护"
+    if topology is None:
+        if parked["mode"] != value and now - parked["started_at"] < policy["reversal_run_seconds"]:
+            return "等待本机冷热换向保护"
+    elif parked["mode"] in ACTIVE and parked["mode"] != value:
+        from zone_control import reversal_wait
+        return reversal_wait(room, value, parked, now, state, trace, topology, policy)
     return None
 
 

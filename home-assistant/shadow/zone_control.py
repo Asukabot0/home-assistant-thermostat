@@ -13,6 +13,7 @@ import zone_model
 DIRECTION = {"heat": 1, "cool": -1}
 HOME_RESPONSE_MIN_SAMPLES = 3
 HOME_RESPONSE_ALPHA = 0.2
+REVERSAL_DEFAULTS = {"reversal_memory_seconds": 10800, "reversal_backoff_max_seconds": 3600}
 
 
 def trend(points, after, now, policy, *, anchored=False):
@@ -423,6 +424,46 @@ def learn_home_response(local, topology, zones, modes, output, readings, live):
 def public_home_response(memory):
     return [{"unit": room, "mode": mode, "rate": entry["rate"], "samples": entry["samples"], "at": entry["at"]}
             for room, modes in sorted(memory.items()) for mode, entry in sorted(modes.items())]
+
+
+def reversals(commands, room, since):
+    """Acknowledged starts of a unit in the mode opposite to its previous start, after `since`."""
+    count, last = 0, None
+    for action in commands:
+        if (action["room"] != room or action["status"] != "proxy_echo" or action["kind"] != "mode"
+                or action["value"] not in ACTIVE):
+            continue
+        if last is not None and action["value"] != last and action["proxy_at"] >= since:
+            count += 1
+        last = action["value"]
+    return count
+
+
+def reversal_wait(room, mode, parked, now, state, trace, topology, policy=POLICY):
+    """Why a stopped unit may not start in the opposite mode yet, or None.
+
+    The minimum off time and low-power proof protect the compressor. Against
+    hunting, the opposite need must hold in the unit's own zone and in the zone
+    it would serve for `tracking_dwell_seconds` counted from the stop, so the
+    coast of the unit's last run is observed first. Each reversal of the unit in
+    the last `reversal_memory_seconds` doubles that time, up to
+    `reversal_backoff_max_seconds`, unless the home target changed since the
+    unit's last start: that reversal is asked for, not hunting.
+    """
+    limits = {key: policy.get(key, value) for key, value in REVERSAL_DEFAULTS.items()}
+    home = topology["actuators"][room]["zone"]
+    last = next((a for a in reversed(state["commands"]) if a["room"] == room and a["status"] == "proxy_echo"
+                 and a["kind"] == "mode" and a["value"] in ACTIVE), None)
+    retargeted = last is not None and home in trace["zones"] and last.get("target_at_send") != trace["zones"][home]["target"]
+    count = 0 if retargeted else reversals(state["commands"], room, now-limits["reversal_memory_seconds"])
+    required = min(policy["tracking_dwell_seconds"]*2**count, limits["reversal_backoff_max_seconds"])
+    keys = {home, (trace["action_scopes"].get(room) or {}).get("zone")} - {None}
+    for key in sorted(keys):
+        zone = trace["zones"].get(key)
+        if (zone is None or not zone["qualified"] or zone["direction"] != mode
+                or now-max(zone["evidence_from"] or now, parked["off_at"]) < required):
+            return f"近期已换向 {count} 次，延长停机后的反向需求确认" if count else "等待停机后重新确认的反向需求"
+    return None
 
 
 def peer_risk(room, zone_key, mode, zones, topology, policy, learned=None):

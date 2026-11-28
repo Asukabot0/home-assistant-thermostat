@@ -795,6 +795,32 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
         self.assertEqual((stopped["commands"][-1]["purpose"],stopped["commands"][-1]["value"]),("energy_off","off"))
         self.assertEqual(self.status("living"),"exit_projected_overrun")
 
+    def test_heating_after_cooling_waits_for_post_stop_evidence_instead_of_an_hour(self):
+        # The old guard counted an hour from the start of the cooling run.
+        for stopped_ago, allowed in ((1500, True), (600, False)):
+            with self.subTest(stopped_ago=stopped_ago):
+                self.reset()
+                self.scene(bed=("off",24,24.0,8),lounge=("off",24,23.4,8),study=("off",24,24.0,8))
+                for seconds in (0,600,600):
+                    self.run_cycle(seconds,bed=24.0,lounge=23.4,study=24.0)
+                parked=json.loads(self.h.journal.read_bytes())["parked"]
+                off_at=self.h.now+600-stopped_ago
+                parked["living"]={"off_at":off_at,"mode":"cool","started_at":off_at-1200}
+                self.h.update_state(parked=parked)
+
+                state=self.run_cycle(600,bed=24.0,lounge=23.4,study=24.0)
+
+                trace=self.trace()
+                self.assertTrue(trace["zones"]["lounge"]["qualified"])
+                self.assertLess(self.h.now-off_at+1200,3600)
+                if allowed:
+                    self.assertEqual([(a["room"],a["purpose"],a["value"]) for a in state["commands"]],
+                                     [("living","energy_start","heat")])
+                else:
+                    self.assertEqual(state["commands"],[])
+                    self.assertIn([["living","mode","heat","energy_start"],"等待停机后重新确认的反向需求"],
+                                  trace["rejections"])
+
     def test_bedroom_and_study_are_isolated_from_each_other_while_connected_through_lounge(self):
         # Study needs cooling, bedroom is cool near the opposite boundary, lounge is comfortable.
         # Because sleep and office have no direct link, bedroom neither assists office nor blocks study via peer_risk.
@@ -948,7 +974,7 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
         self.assertIsNone(steady_learning.learning_active(legacy_session,"study",virtual,100,lock_group=fallback_groups["study"]))
 
 
-class LearnedResponseTests(unittest.TestCase):
+class LearnedResponseAndReversalTests(unittest.TestCase):
     topology={"actuators":{"living":{"zone":"lounge"}},"zone_versions":{"lounge":"v1"}}
 
     def learn(self, local, to, delta, *, output=True, since=100, changed=0, version="v1"):
@@ -996,6 +1022,34 @@ class LearnedResponseTests(unittest.TestCase):
         self.assertFalse(home_headroom(zone,"cool",False,learned(0.4),POLICY))
         self.assertFalse(home_headroom(dict(zone,measured=23.5),"heat",False,learned(0.4),POLICY))
 
+    def test_reversal_needs_post_stop_evidence_that_doubles_with_recent_reversals(self):
+        from zone_control import reversal_wait, reversals
+        from house_policy import POLICY
+        start=lambda value, at, target=24: {"room":"living","status":"proxy_echo","kind":"mode","value":value,
+                                            "proxy_at":at,"target_at_send":target}
+        commands=[start("heat",0),start("cool",1000),start("cool",2000),start("heat",3000),
+                  dict(start("cool",3500),status="unconfirmed"),dict(start("heat",3600),room="study")]
+        self.assertEqual(reversals(commands,"living",0),2)
+        self.assertEqual(reversals(commands,"living",2500),1)
+        trace={"zones":{"lounge":{"qualified":True,"direction":"cool","evidence_from":20000,"target":24}},
+               "action_scopes":{"living":{"zone":"lounge"}}}
+        parked={"off_at":20300,"mode":"heat"}
+        waiting="等待停机后重新确认的反向需求"
+        once=[start("heat",15000),start("cool",16000)]
+        thrice=[start("cool",14000),start("heat",15000),start("cool",16000),start("heat",17000)]
+        retargeted=[start("heat",15000),start("cool",16000),start("heat",19000,target=23)]
+        for history, now, expected in (([],21499,waiting),([],21500,None),
+                                       (once,22699,"近期已换向 1 次，延长停机后的反向需求确认"),(once,22700,None),
+                                       (thrice,23899,"近期已换向 3 次，延长停机后的反向需求确认"),(thrice,23900,None),
+                                       ([start("heat",1000),start("cool",2000)],21500,None),(retargeted,21500,None)):
+            with self.subTest(history=len(history),now=now):
+                self.assertEqual(reversal_wait("living","cool",parked,now,{"commands":history},trace,self.topology,POLICY),
+                                 expected)
+        for zone in ({"qualified":False,"direction":"cool","evidence_from":20000,"target":24},
+                     {"qualified":True,"direction":"heat","evidence_from":20000,"target":24}):
+            with self.subTest(zone=zone):
+                self.assertEqual(reversal_wait("living","cool",parked,30000,{"commands":[]},
+                                               dict(trace,zones={"lounge":zone}),self.topology,POLICY),waiting)
 
 
 if __name__=="__main__":
