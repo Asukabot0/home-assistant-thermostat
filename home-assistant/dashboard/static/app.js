@@ -67,7 +67,9 @@
     reduction_wait_seconds: ["减载后反馈等待", "s"],
     min_run_seconds: ["设备最短运行时间", "s"],
     min_off_seconds: ["停机最短等待 / 低耗证明", "s"],
-    reversal_run_seconds: ["冷热换向保护间隔", "s"],
+    reversal_run_seconds: ["冷热换向保护间隔（仅旧两区路径）", "s"],
+    reversal_memory_seconds: ["换向次数统计窗口", "s"],
+    reversal_backoff_max_seconds: ["反复换向时的最长确认时间", "s"],
     lower_output_observe_seconds: ["交接低耗连续观察", "s"],
     peer_fairness_wait_seconds: ["双区冲突公平轮换窗", "s"],
     maintain_confirmation_seconds: ["维持设温学习确认时长", "s"],
@@ -709,7 +711,9 @@
       ]);
       for (const p of parked) {
         const minOffTxt = p.min_off_remaining_s > 0 ? `停机剩 ${fmtDur(p.min_off_remaining_s)}` : "最短停机已满";
-        const revTxt = p.reversal_remaining_s > 0 ? `换向保护剩 ${fmtDur(p.reversal_remaining_s)}` : "换向保护已满";
+        const revTxt = p.reversal_rule === "post_stop_evidence"
+          ? (p.reversal_remaining_s > 0 ? `反向需求最早还需确认 ${fmtDur(p.reversal_remaining_s)}` : "换向只待反向需求确认")
+          : (p.reversal_remaining_s > 0 ? `换向保护剩 ${fmtDur(p.reversal_remaining_s)}` : "换向保护已满");
         pPanel.appendChild(
           el("div", { style: "display:flex; flex-wrap:wrap; justify-content:space-between; gap:6px; padding:4px 0; border-top:1px solid var(--border);" }, [
             el("span", { text: `${p.room_name || p.room}（原模式 ${p.mode || "—"} · 已停 ${fmtDur(p.off_elapsed_s)}）` }),
