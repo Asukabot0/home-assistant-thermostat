@@ -451,7 +451,7 @@ def reversals(commands, room, since):
     return count
 
 
-def reversal_wait(room, mode, parked, now, state, trace, topology, policy=POLICY):
+def reversal_wait(room, mode, target, parked, now, state, trace, topology, policy=POLICY):
     """Why a stopped unit may not start in the opposite mode yet, or None.
 
     The minimum off time and low-power proof protect the compressor. Against
@@ -459,17 +459,17 @@ def reversal_wait(room, mode, parked, now, state, trace, topology, policy=POLICY
     it would serve for `tracking_dwell_seconds` counted from the stop, so the
     coast of the unit's last run is observed first. Each reversal of the unit in
     the last `reversal_memory_seconds` doubles that time, up to
-    `reversal_backoff_max_seconds`, unless the home target changed since the
-    unit's last start: that reversal is asked for, not hunting.
+    `reversal_backoff_max_seconds`, unless the unit's own thermostat target,
+    the source of `target_at_send`, changed since its last start: that reversal
+    is asked for, not hunting.
     """
     limits = {key: policy.get(key, value) for key, value in REVERSAL_DEFAULTS.items()}
-    home = topology["actuators"][room]["zone"]
     last = next((a for a in reversed(state["commands"]) if a["room"] == room and a["status"] == "proxy_echo"
                  and a["kind"] == "mode" and a["value"] in ACTIVE), None)
-    retargeted = last is not None and home in trace["zones"] and last.get("target_at_send") != trace["zones"][home]["target"]
+    retargeted = last is not None and target is not None and last.get("target_at_send") != target
     count = 0 if retargeted else reversals(state["commands"], room, now-limits["reversal_memory_seconds"])
     required = min(policy["tracking_dwell_seconds"]*2**count, limits["reversal_backoff_max_seconds"])
-    keys = {home, (trace["action_scopes"].get(room) or {}).get("zone")} - {None}
+    keys = {topology["actuators"][room]["zone"], (trace["action_scopes"].get(room) or {}).get("zone")} - {None}
     for key in sorted(keys):
         zone = trace["zones"].get(key)
         if (zone is None or not zone["qualified"] or zone["direction"] != mode

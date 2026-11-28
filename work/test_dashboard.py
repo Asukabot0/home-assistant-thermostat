@@ -146,7 +146,7 @@ class DashboardCollectorTests(unittest.TestCase):
         journal = {"parked": {"living": {"off_at": 9000, "mode": "cool", "started_at": 8000}},
                    "commands": [start("heat", 1000), start("cool", 8000)]}
         rooms = {"living": {"name": "Living room"}}
-        status_rooms = {"living": {"mode_reported": "off", "zone_target_c": 24}}
+        status_rooms = {"living": {"mode_reported": "off", "target_c": 24, "zone_target_c": 25}}
         topology = {"actuators": {"living": {"zone": "lounge", "lock_group": "living", "influences": {"lounge": 1}}}}
 
         zoned = _build_actuators(rooms, status_rooms, {}, journal, {}, topology, None, DEFAULT_POLICY, 10000)[0]["parked_info"]
@@ -154,7 +154,7 @@ class DashboardCollectorTests(unittest.TestCase):
                           zoned["reversal_elapsed_s"], zoned["reversal_remaining_s"]),
                          ("post_stop_evidence", 1, 2400, 1000, 1400))
 
-        retargeted = {"living": {"mode_reported": "off", "zone_target_c": 23}}
+        retargeted = {"living": {"mode_reported": "off", "target_c": 23, "zone_target_c": 25}}
         asked = _build_actuators(rooms, retargeted, {}, journal, {}, topology, None, DEFAULT_POLICY, 10000)[0]["parked_info"]
         self.assertEqual((asked["recent_reversals"], asked["reversal_required_s"]), (0, 1200))
 

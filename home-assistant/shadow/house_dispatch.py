@@ -167,7 +167,7 @@ def final_gate(candidate, now, live, readings, connected, state, configurations,
             return "等待本机冷热换向保护"
     elif parked["mode"] in ACTIVE and parked["mode"] != value:
         from zone_control import reversal_wait
-        return reversal_wait(room, value, parked, now, state, trace, topology, policy)
+        return reversal_wait(room, value, target, parked, now, state, trace, topology, policy)
     return None
 
 

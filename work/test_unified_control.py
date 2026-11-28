@@ -1055,12 +1055,18 @@ class LearnedResponseAndReversalTests(unittest.TestCase):
                                        (thrice,23899,"近期已换向 3 次，延长停机后的反向需求确认"),(thrice,23900,None),
                                        ([start("heat",1000),start("cool",2000)],21500,None),(retargeted,21500,None)):
             with self.subTest(history=len(history),now=now):
-                self.assertEqual(reversal_wait("living","cool",parked,now,{"commands":history},trace,self.topology,POLICY),
+                self.assertEqual(reversal_wait("living","cool",24,parked,now,{"commands":history},trace,self.topology,POLICY),
                                  expected)
+        # A zone target taken from another source (an entity, or a shared zone) is not a retargeting.
+        shared=dict(trace,zones={"lounge":dict(trace["zones"]["lounge"],target=25)})
+        self.assertEqual(reversal_wait("living","cool",24,parked,22699,{"commands":once},shared,self.topology,POLICY),
+                         "近期已换向 1 次，延长停机后的反向需求确认")
+        self.assertEqual(reversal_wait("living","cool",None,parked,22699,{"commands":once},trace,self.topology,POLICY),
+                         "近期已换向 1 次，延长停机后的反向需求确认")
         for zone in ({"qualified":False,"direction":"cool","evidence_from":20000,"target":24},
                      {"qualified":True,"direction":"heat","evidence_from":20000,"target":24}):
             with self.subTest(zone=zone):
-                self.assertEqual(reversal_wait("living","cool",parked,30000,{"commands":[]},
+                self.assertEqual(reversal_wait("living","cool",24,parked,30000,{"commands":[]},
                                                dict(trace,zones={"lounge":zone}),self.topology,POLICY),waiting)
 
 

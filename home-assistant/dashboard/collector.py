@@ -594,16 +594,16 @@ def _zone_display_name(
     return f"{friendly} ({zone_key})" if friendly else zone_key
 
 
-def _recent_reversals(commands: Any, room: str, since: float, home_target: float | None) -> int:
+def _recent_reversals(commands: Any, room: str, since: float, target: float | None) -> int:
     """Reversals counted for the backoff, as in `zone_control.reversal_wait`.
 
     Acknowledged starts in the mode opposite to the previous start; none count
-    when the home target changed since the unit's last start.
+    when the unit's own thermostat target changed since its last start.
     """
     starts = [action for action in (commands if isinstance(commands, list) else ())
               if isinstance(action, dict) and action.get("room") == room and action.get("status") == "proxy_echo"
               and action.get("kind") == "mode" and action.get("value") in ACTIVE_MODES]
-    if starts and home_target is not None and _num(starts[-1].get("target_at_send")) != home_target:
+    if starts and target is not None and _num(starts[-1].get("target_at_send")) != target:
         return 0
     count = 0
     for previous, action in zip(starts, starts[1:]):
@@ -1015,7 +1015,7 @@ def _build_actuators(
                 rule = "post_stop_evidence"
                 rev_elapsed = off_elapsed
                 recent_reversals = _recent_reversals(journal_commands, room, now - rev_memory,
-                                                     _num(detail.get("zone_target_c")))
+                                                     _num(detail.get("target_c")))
                 rev_required = (min(dwell_req * 2 ** recent_reversals, rev_cap)
                                 if parked_raw.get("mode") in ACTIVE_MODES else 0.0)
             parked_info = {
