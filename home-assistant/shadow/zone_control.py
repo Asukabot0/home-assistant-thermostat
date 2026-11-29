@@ -396,10 +396,12 @@ def home_headroom(home_zone, mode, running, learned, policy=POLICY):
 
 
 def learn_home_response(local, topology, zones, modes, output, readings, live):
-    """Learn how fast each unit moves its own zone from report pairs taken while it ran with real output.
+    """Learn how fast each unit moves its own zone from report pairs taken while its compressor ran.
 
-    Samples of a unit no longer configured, or taken under another definition of
-    its zone, are discarded at once, also while the unit is stopped.
+    Both reports must follow the unit's last mode change and the start of its
+    current stretch above the running power threshold, so fan-only idling does
+    not count. Samples of a unit no longer configured, or taken under another
+    definition of its zone, are discarded at once, also while the unit is stopped.
     """
     memory = local.setdefault("home_response", {})
     for room in list(memory):
@@ -416,7 +418,7 @@ def learn_home_response(local, topology, zones, modes, output, readings, live):
             continue
         recent = zone.get("recent_trend")
         since = (((readings.get(room) or {}).get("power_evidence") or {}).get("bands", {})
-                 .get("above_low", {}).get("since"))
+                 .get("high", {}).get("since"))
         if (recent is None or recent["from"] < live[room]["adapter"]["last_mode_change"]
                 or since is None or since > recent["from"]):
             continue

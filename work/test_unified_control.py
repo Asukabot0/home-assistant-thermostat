@@ -999,7 +999,7 @@ class LearnedResponseAndReversalTests(unittest.TestCase):
         from zone_control import learn_home_response
         topology=dict(self.topology,zone_versions={"lounge":version})
         zones={"lounge":{"quality":"fresh","recent_trend":{"delta":delta,"from":to-300,"to":to,"reports":2}}}
-        readings={"living":{"power_evidence":{"bands":{"above_low":{"since":since}}}}}
+        readings={"living":{"power_evidence":{"bands":{"above_low":{"since":0},"high":{"since":since}}}}}
         live={"living":{"adapter":{"last_mode_change":changed}}}
         return learn_home_response(local,topology,zones,{"living":"cool"},{"living":output},readings,live)
 
@@ -1009,7 +1009,8 @@ class LearnedResponseAndReversalTests(unittest.TestCase):
         self.learn(local,700,-0.2)
         self.assertEqual(local["home_response"]["living"]["cool"]["samples"],1)
         self.assertEqual(self.learn(local,1000,-0.6)["living"]["cool"]["rate"],0.7)
-        for kwargs in ({"output":False},{"since":1100},{"changed":1100}):
+        # Fan-only idling has output above the off level but no stretch above the running threshold.
+        for kwargs in ({"output":False},{"since":1100},{"since":None},{"changed":1100}):
             with self.subTest(**kwargs):
                 self.assertEqual(self.learn(local,1300,-2.0,**kwargs)["living"]["cool"]["samples"],2)
         self.assertEqual(self.learn(local,1300,-0.3,version="v2")["living"]["cool"],
