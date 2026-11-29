@@ -195,6 +195,13 @@ class TelemetryTests(unittest.TestCase):
                          [{"unit":public.aliases["room_private"],"mode":"cool","rate":0.82,"samples":5,"at":300}])
         self.assertNotIn(b"room_private",evidence.json_bytes(out))
 
+    def test_public_projection_keeps_learned_setpoint_offsets(self):
+        public=evidence.PublicSchema("a"*64,{"room_private":{}},{})
+        learned=[{"unit":"room_private","mode":"cool","offset":1.65,"low":1.3,"high":2.0,"bound":1.3,"samples":[75.1,9.8],"error":0.0}]
+        out=public.audit({"event":"cycle","at":1,"assessment":{"setpoint_offsets":learned}})
+        self.assertEqual(out["assessment"]["setpoint_offsets"],[dict(learned[0],unit=public.aliases["room_private"])])
+        self.assertNotIn(b"room_private",evidence.json_bytes(out))
+
     def test_public_projection_preserves_zone_and_removes_unrelated_fields(self):
         topo={"zones":{"area_private":{"primary":"s"}},"sensors":{"s":{"entity":"sensor.private"}}}
         public=evidence.PublicSchema("a"*64,{},topo)

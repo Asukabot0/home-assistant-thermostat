@@ -172,6 +172,26 @@ class DashboardCollectorTests(unittest.TestCase):
         self.assertEqual(_recent_reversals(history + [start("heat", 19000, target=None)], "living", 10000, 24), 2)
         self.assertEqual(_recent_reversals(history + [start("heat", 19000, target=23)], "living", 10000, 24), 0)
 
+    def test_learned_setpoint_offsets_shape_the_initial_forecast_and_actuator_view(self):
+        from dashboard.collector import DEFAULT_POLICY, _build_actuators, _learned_initial
+
+        closed_loop = {"setpoint_offset": {"living": {"modes": {
+            "cool": {"offset": 1.65, "low": 1.3, "high": 2.0, "bound": 1.3},
+            "heat": {"offset": None, "low": None, "high": None, "bound": None}}},
+            "study": {"modes": {"cool": {"offset": None, "bound": 0.3}}},
+            "bedroom": {"modes": {"cool": {"offset": None, "bound": -1.1}}}}}
+        zone = {"target": 24, "source_version": "v"}
+        self.assertEqual(_learned_initial("living", "cool", zone, closed_loop, [22, 26], DEFAULT_POLICY), 26)
+        self.assertEqual(_learned_initial("study", "cool", zone, closed_loop, [22, 26], DEFAULT_POLICY), 25)
+        self.assertEqual(_learned_initial("bedroom", "cool", zone, closed_loop, [22, 26], DEFAULT_POLICY), 24)
+
+        journal = {"closed_loop": closed_loop}
+        rooms = {"living": {"name": "Living room"}}
+        actuator = _build_actuators(rooms, {"living": {"mode_reported": "cool"}}, {}, journal, {}, None, None,
+                                    DEFAULT_POLICY, 1000)[0]
+        self.assertEqual(actuator["learned_offsets"]["cool"], {"offset": 1.65, "low": 1.3, "high": 2.0, "bound": 1.3})
+        self.assertEqual(actuator["learned_offsets"]["heat"]["offset"], None)
+
     def test_queued_transaction_initial_safety_easing_and_reversal_initial(self):
         with TemporaryDirectory() as tmp:
             paths = self._empty_paths(Path(tmp))

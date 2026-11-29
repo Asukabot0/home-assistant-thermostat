@@ -1017,6 +1017,15 @@
       for (const [mKey, mVal] of Object.entries(a.learned_maintenance || {})) {
         footerTags.appendChild(el("span", { class: "badge badge-muted mono", text: `维持学习(${mKey}): ${mVal.setpoint}℃` }));
       }
+      for (const [mKey, oVal] of Object.entries(a.learned_offsets || {})) {
+        const sign = (v) => `${v >= 0 ? "+" : ""}${v.toFixed(2)}℃`;
+        const text = oVal.offset !== null && oVal.offset !== undefined
+          ? `设温偏置(${mKey}): ${sign(oVal.offset)}（${oVal.low}～${oVal.high}）`
+          : oVal.bound !== null && oVal.bound !== undefined
+            ? `设温偏置(${mKey}): ${mKey === "cool" ? "高于" : "低于"} ${sign(oVal.bound)}`
+            : `设温偏置(${mKey}): 学习中`;
+        footerTags.appendChild(el("span", { class: "badge badge-muted mono", text }));
+      }
       if (a.shadow_latest?.within_comfort_pct !== null && a.shadow_latest?.within_comfort_pct !== undefined) {
         footerTags.appendChild(
           el("span", {

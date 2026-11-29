@@ -24,7 +24,8 @@ from pilot_gate import ROOMS, matching_feedback, room_advice, room_feedback
 from service import CONFIG, POWER_REPORT_GAP_SECONDS, encode, local
 from live_evidence import attach as attach_power
 from topology import extra_inputs, read_topology
-from zone_control import allows_assistance, assistance_initial, coordinate as coordinate_zones, learned_initial
+from zone_control import (allows_assistance, assistance_initial, coordinate as coordinate_zones, learned_initial,
+                          resting_setting)
 
 
 PERMIT = DATA_DIR / "continuous-permit.json"
@@ -563,7 +564,8 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
             home_zone = trace["zones"][TOPOLOGY["actuators"][room]["zone"]]
             initial = (learned_initial(room, mode, home_zone, state["closed_loop"], ROOMS[room]["soft_limits"][mode])
                        if zone_name == home_zone["key"] else
-                       assistance_initial(mode, home_zone, ROOMS[room]["soft_limits"][mode]))
+                       assistance_initial(mode, home_zone, ROOMS[room]["soft_limits"][mode],
+                                          resting=resting_setting(room, mode, home_zone, state["closed_loop"])))
             target = home_zone["target"]
             trace["feasible"].setdefault(zone_name, []).append(room)
             trace["action_scopes"][room] = dict(binding, before_c=zone["measured"], at=zone["at"])
@@ -637,7 +639,7 @@ def display_progress(message, details, trace, selection=None):
         return
     control = {key: trace.get(key) for key in ("topology", "definition", "zones", "environment", "season", "need", "owner",
                                                "lead", "risks", "candidates", "rejections", "pending_rooms", "unmet", "handoff", "conflict", "yielding_blocks", "elected",
-                                               "zone_model", "home_response")}
+                                               "zone_model", "home_response", "setpoint_offsets")}
     control.update(at=time(), selected=selection)
     publish(message, details, control=control)
 
