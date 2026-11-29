@@ -132,6 +132,21 @@ class ZoneModelTests(unittest.TestCase):
         self.assertNotIn(("ua", "heat", "b"), learned)  # Heating was never excited.
         self.assertEqual(zone_model.trusted(learned, self.local["model"], self.topology), learned)
 
+    def test_an_influence_far_above_the_configuration_is_implausible_and_never_used(self):
+        # 2026-11-29 (+08): the study unit seemed to cool the bedroom as much as the study (0.97 ± 0.10)
+        # though the two zones are not connected; the whole house cooled in the evening while it ran.
+        topology, local = site(ua_b=0), {}
+        run(House(), topology, local, POLICY, 2*1440)
+        learned = zone_model.influence(local["model"], topology, POLICY)
+        cross = learned[("ua", "cool", "b")]
+        self.assertAlmostEqual(cross["ratio"], 0.5, delta=0.15)
+        self.assertEqual(cross["status"], "implausible")
+        self.assertNotIn(("ua", "cool", "b"), zone_model.trusted(learned, local["model"], topology))
+        self.assertEqual(zone_model.risk_influences("ua", "cool", topology, learned), {"a": 1, "b": 0})
+        self.assertFalse(zone_model.negligible(learned, "ua", "cool", "b"))
+        relaxed = zone_model.influence(local["model"], topology, dict(POLICY, influence_plausible_margin=0.6))
+        self.assertEqual(relaxed[("ua", "cool", "b")]["status"], "significant")
+
     def test_risk_influences_follow_confident_learning_only(self):
         learned = {("ub", "cool", "a"): {"status": "negligible", "ratio": 0.01, "std": 0.02},
                    ("ub", "cool", "c"): {"status": "significant", "ratio": 0.6, "std": 0.05},
