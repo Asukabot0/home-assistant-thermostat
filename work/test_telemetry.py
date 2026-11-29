@@ -209,6 +209,18 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(out["assessment"]["coast"],[dict(learned[0],unit=public.aliases["room_private"])])
         self.assertNotIn(b"room_private",evidence.json_bytes(out))
 
+    def test_public_projection_keeps_report_intervals_and_overdue_zones(self):
+        topology={"zones":{"zone_private":{"primary":"sensor_private"}},"sensors":{"sensor_private":{"role":"primary"}}}
+        public=evidence.PublicSchema("a"*64,{},topology)
+        out=public.audit({"event":"cycle","at":1,"assessment":{
+            "report_intervals":[{"zone":"zone_private","typical":298,"slow":298,"samples":48,"at":1795920973.7}],
+            "zones":{"zone_private":{"measured":24.1,"report_overdue":True}}}})
+        alias=public.aliases["zone_private"]
+        self.assertEqual(out["assessment"]["report_intervals"],
+                         [{"zone":alias,"typical":298,"slow":298,"samples":48,"at":1795920973.7}])
+        self.assertTrue(out["assessment"]["zones"][alias]["report_overdue"])
+        self.assertNotIn(b"zone_private",evidence.json_bytes(out))
+
     def test_public_projection_preserves_zone_and_removes_unrelated_fields(self):
         topo={"zones":{"area_private":{"primary":"s"}},"sensors":{"s":{"entity":"sensor.private"}}}
         public=evidence.PublicSchema("a"*64,{},topo)

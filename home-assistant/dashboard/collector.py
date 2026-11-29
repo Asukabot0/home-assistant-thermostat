@@ -121,6 +121,7 @@ ACTUATOR_STATUS_LABELS = {
     "wait_coordinated_exit": "等待对侧反向设备协调退出",
     "unmet_conflicting_demand": "双区需求冲突，暂无法满足",
     "observe_local_response": "等待动作后观察期与新室温上报",
+    "wait_overdue_report": "测点超过常规间隔未上报，暂停加码与启机",
     "hold_effective_setting": "维持当前有效设温",
     "verify_previous_yielding_action": "核验前一次交接减载反馈",
 }
@@ -708,6 +709,7 @@ def _build_zone_states(
     unmet = control.get("unmet") if isinstance(control.get("unmet"), dict) else {}
     yielding_blocks = control.get("yielding_blocks") if isinstance(control.get("yielding_blocks"), dict) else {}
     trackers = closed_loop.get("trackers") if isinstance(closed_loop.get("trackers"), dict) else {}
+    intervals = closed_loop.get("report_interval") if isinstance(closed_loop.get("report_interval"), dict) else {}
 
     dwell_req = float(policy.get("tracking_dwell_seconds", 1200))
     span_req = float(policy.get("tracking_report_span_seconds", 600))
@@ -891,6 +893,8 @@ def _build_zone_states(
             "evidence_from": _num(z.get("evidence_from")),
             "last_report_at": at_ts,
             "report_age_s": round(max(0.0, now - at_ts), 1) if at_ts is not None else None,
+            "report_interval_s": _num((intervals.get(key) or {}).get("typical")) if isinstance(intervals.get(key), dict) else None,
+            "report_overdue": bool(z.get("report_overdue")),
             "source_version": z.get("source_version"),
             "feasible_actuators": list(feasible.get(key) or []),
             "unmet_reason": unmet.get(key),
@@ -1896,16 +1900,30 @@ def _infer_next_command(
                     max_rem = max(max_rem, rem)
                     has_timer = True
 
-                got_new_report = zone_rep is not None and zone_rep > anchor
+                interval = owner_zone.get("report_interval_s")
+                lag = interval / 2 if interval else 0.0
+                got_new_report = zone_rep is not None and zone_rep > anchor + lag
                 if not got_new_report:
                     waiting_report = True
                 blockers.append({
                     "code": "new_zone_report",
                     "label": "动作后的独立新室温上报",
-                    "detail": "已收到动作后新测温" if got_new_report else "需收到晚于上次动作回显的新测温上报",
+                    "detail": "已收到动作后新测温" if got_new_report else (
+                        f"需收到动作回显 {_format_duration_zh(lag)} 之后的新测温上报（半个常规上报间隔）" if lag
+                        else "需收到晚于上次动作回显的新测温上报"),
                     "met": got_new_report,
                     "remaining_s": None,
                     "progress_pct": 100 if got_new_report else 0,
+                })
+            if owner_zone.get("report_overdue"):
+                waiting_report = True
+                blockers.append({
+                    "code": "report_overdue",
+                    "label": "区域测点按常规间隔上报",
+                    "detail": "超过 2.5 个常规上报间隔未上报，暂停加码与启机",
+                    "met": False,
+                    "remaining_s": None,
+                    "progress_pct": 0,
                 })
 
             if chosen_act["parked"] and chosen_act["parked_info"]:

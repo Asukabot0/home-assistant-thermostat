@@ -192,6 +192,16 @@ class DashboardCollectorTests(unittest.TestCase):
         self.assertEqual(actuator["learned_offsets"]["cool"], {"offset": 1.65, "low": 1.3, "high": 2.0, "bound": 1.3})
         self.assertEqual(actuator["learned_offsets"]["heat"]["offset"], None)
 
+    def test_zone_view_shows_the_learned_report_interval_and_overdue_flag(self):
+        from dashboard.collector import DEFAULT_POLICY, _build_zone_states
+
+        control = {"zones": {"lounge": {"measured": 24.1, "target": 24.0, "at": 900.0, "quality": "fresh",
+                                         "intent": "maintain", "reason": "near_target", "report_overdue": True}}}
+        closed_loop = {"report_interval": {"lounge": {"typical": 298, "slow": 298, "intervals": [298] * 6, "last": 900}}}
+        zone = _build_zone_states(control, closed_loop, DEFAULT_POLICY, 1700.0, None)[0]
+        self.assertEqual((zone["report_interval_s"], zone["report_overdue"], zone["report_age_s"]), (298, True, 800.0))
+        self.assertIsNone(_build_zone_states(control, {}, DEFAULT_POLICY, 1700.0, None)[0]["report_interval_s"])
+
     def test_learned_coast_is_shown_on_the_actuator(self):
         from dashboard.collector import DEFAULT_POLICY, _build_actuators
 
