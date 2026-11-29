@@ -419,6 +419,33 @@ class UnifiedCycleTests(unittest.TestCase):
                 last = next(x.kwargs for x in reversed(self.audit.call_args_list) if x.args == ("cycle",) and "rooms" in x.kwargs)
                 self.assertEqual(last["rooms"]["bedroom"]["status"], status)
 
+    def test_learned_coast_turns_a_projected_reduction_into_a_stop(self):
+        # The 24.1℃ case above projects 0.38℃ past the target; a 0.2℃ coast takes it past the ideal band.
+        for coast, expected, status in ((None, ("zone_reduce", 24), "reduce_projected_or_neighbor_overrun"),
+                                        (0.1, ("energy_off", "off"), "exit_projected_overrun")):
+            with self.subTest(coast=coast):
+                self.h.journal.unlink(missing_ok=True)
+                self.h.calls.clear()
+                self.h.now = fixture.NOW
+                self.scene(bed=("cool", 23, 24.6, 538))
+                if coast:
+                    self.h.update_state(closed_loop={"coast": {"bedroom": {"modes": {"cool": {
+                        "definition": self.topology["zone_versions"]["sleep"], "coast": coast, "spread": coast,
+                        "samples": 3, "at": 0}}}}})
+                self.run_cycle()
+                self.h.update_state(commands=[{
+                    "room": "bedroom", "kind": "temperature", "value": 23, "before": ["cool", 24, "auto"],
+                    "sent_at": self.h.now+30, "proxy_at": self.h.now+30, "purpose": "zone_strengthen",
+                    "status": "proxy_echo", "followup": {}, "control": {"zone": "sleep", "definition": "fixture"}}])
+
+                eased = self.run_cycle(630, bed=24.1)
+
+                self.assertEqual((eased["commands"][-1]["purpose"], eased["commands"][-1]["value"]), expected)
+                last = next(x.kwargs for x in reversed(self.audit.call_args_list) if x.args == ("cycle",) and "rooms" in x.kwargs)
+                self.assertEqual(last["rooms"]["bedroom"]["status"], status)
+                self.assertEqual(self.trace()["coast"], [] if coast is None else [
+                    {"unit": "bedroom", "mode": "cool", "coast": coast, "spread": coast, "samples": 3, "at": 0}])
+
     def test_comfort_overrun_at_weakest_setting_still_respects_minimum_runtime(self):
         self.scene(bed=("cool", 26, 23.0, 538))
         self.h.recent_adjustment("bedroom", 25, ago=5)
@@ -1123,6 +1150,16 @@ class LearnedResponseAndReversalTests(unittest.TestCase):
         self.assertTrue(home_headroom(zone,"cool",False,learned(0.3),POLICY))
         self.assertFalse(home_headroom(zone,"cool",False,learned(0.4),POLICY))
         self.assertFalse(home_headroom(dict(zone,measured=23.5),"heat",False,learned(0.4),POLICY))
+
+    def test_home_headroom_counts_the_coast_after_the_unit_stops(self):
+        from zone_control import home_headroom
+        from house_policy import POLICY
+        zone={"measured":24.5,"target":24,"response_trend":None,"recent_trend":{"delta":-0.4}}
+        learned={"cool":{"rate":0.3,"samples":3}}
+        self.assertTrue(home_headroom(zone,"cool",True,None,POLICY,0.1))
+        self.assertFalse(home_headroom(zone,"cool",True,None,POLICY,0.2))
+        self.assertTrue(home_headroom(zone,"cool",False,learned,POLICY,0.0))
+        self.assertFalse(home_headroom(zone,"cool",False,learned,POLICY,0.1))
 
     def test_reversal_needs_post_stop_evidence_that_doubles_with_recent_reversals(self):
         from zone_control import reversal_wait, reversals
