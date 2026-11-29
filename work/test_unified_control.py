@@ -88,6 +88,56 @@ class UnifiedCycleTests(unittest.TestCase):
         self.assertEqual(len(self.h.calls),1)
         self.assertEqual(self.trace()["zones"]["sleep"]["intent"],"maintain")
 
+    def learned_intervals(self, zone, typical):
+        return {"report_interval": {zone: {"definition": self.topology["zone_versions"][zone], "last": None,
+                                           "intervals": [typical]*6, "typical": typical, "slow": typical}}}
+
+    def restart(self, typical=None):
+        self.h.journal.unlink(missing_ok=True)
+        self.h.calls.clear()
+        self.h.now = fixture.NOW
+        self.scene()
+        if typical:
+            self.h.update_state(closed_loop=self.learned_intervals("sleep", typical))
+
+    def test_strengthening_waits_for_a_report_half_an_interval_after_the_last_command(self):
+        for typical, stacked in ((None, 2), (600, 1)):
+            with self.subTest(typical=typical):
+                self.restart(typical)
+                self.run_cycle(bed=23.4)
+                self.run_cycle(600, bed=23.4)
+                self.run_cycle(600, bed=23.1)
+                self.assertEqual(self.run_cycle(600, bed=23.25, cache=("living", "study"))["commands"][-1]["value"], 23)
+                self.run_cycle(50, bed=23.2)
+
+                self.run_cycle(600, cache=("bedroom",))
+
+                # A sleep report 50 s after the command cannot show its effect.
+                self.assertEqual(len(self.h.calls), stacked)
+                if typical:
+                    self.assertEqual(self.status(), "observe_local_response")
+                    self.run_cycle(300, bed=23.2)
+                    self.assertEqual(len(self.h.calls), 2)
+
+    def test_overdue_zone_report_holds_strengthening(self):
+        for typical, purposes in ((None, ["zone_strengthen"]), (200, [])):
+            with self.subTest(typical=typical):
+                self.restart(typical)
+                self.run_cycle(bed=23.4)
+                self.run_cycle(600, bed=23.4)
+                self.run_cycle(600, bed=23.1)
+
+                held = self.run_cycle(600, cache=("bedroom", "living", "study"))
+
+                self.assertEqual([c["purpose"] for c in held["commands"]], purposes)
+                self.assertEqual(self.trace()["zones"]["sleep"]["report_overdue"], bool(typical))
+                if typical:
+                    self.assertEqual(self.status(), "wait_overdue_report")
+
+    def status(self, room="bedroom"):
+        return next(x.kwargs for x in reversed(self.audit.call_args_list)
+                    if x.args == ("cycle",) and "rooms" in x.kwargs)["rooms"][room]["status"]
+
     def test_confirmed_return_aborts_increase_and_light_to_heavy_keeps_duration(self):
         self.scene(bed=("heat",22,22.4,8))
         self.run_cycle(bed=22.4)
