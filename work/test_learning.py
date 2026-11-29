@@ -4,6 +4,7 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "home-assistant/shadow"))
+from house_policy import POLICY
 import zone_control
 
 
@@ -108,6 +109,170 @@ class SetpointOffsetTests(unittest.TestCase):
         self.assertIsNone(resting({"offset": None, "bound": None}))
         self.assertIsNone(resting({"offset": 1.0, "bound": 0.5}, target=None))
         self.assertIsNone(zone_control.resting_setting("living", "cool", {"target": 24}, {}))
+
+
+class CoastTests(unittest.TestCase):
+    topology = {"actuators": {"bedroom": {"zone": "sleep", "influences": {"sleep": 1.0}},
+                              "living": {"zone": "lounge", "influences": {"lounge": 1.0, "sleep": 0.35}}},
+                "zone_versions": {"sleep": "v1", "lounge": "v1"}}
+
+    def cycle(self, local, now, *, modes=None, watts=None, parked=None, points=None, actions=(), version="v1", report=None,
+              changed=None):
+        modes = {"bedroom": "off", "living": "off", **(modes or {})}
+        watts = {"bedroom": 5, "living": 5, **(watts or {})}
+        live = {room: {"adapter": {"mode": modes[room], "power": watts[room], "from_power_s": 10,
+                                   **({"last_mode_change": changed} if changed is not None else {})},
+                       "power_context": ["meter", 1]} for room in modes}
+        readings = {room: {"power_evidence": {"context": ["meter", 1], "last_report": now-10 if report is None else report,
+                                              "bands": {"high": {"threshold": 176}}}} for room in modes}
+        if points is not None:
+            local["trackers"] = {zone: {"points": [p for p in series if p[0] <= now]} for zone, series in points.items()}
+        topology = dict(self.topology, zone_versions={"sleep": version, "lounge": version})
+        return zone_control.learn_coast(local, topology, live, readings, parked or {}, list(actions), now, POLICY)
+
+    def run_and_stop(self, local, start, after, *, unit="living", zone="lounge", reference=(100, 24.2), stop_at=150,
+                     others=None):
+        points = {zone: [[start+reference[0], reference[1]], *([start+400+300*i, v] for i, v in enumerate(after))]}
+        running = {peer: "cool" for peer in others or {}}
+        for now in (start, start+60, start+120):
+            self.cycle(local, now, modes={**running, unit: "cool"}, watts={**(others or {}), unit: 600}, points=points)
+        for now in range(start+200, start+stop_at+POLICY["sparse_report_age_seconds"]+101, 100):
+            self.cycle(local, now, modes=running, watts=others, points=points,
+                       parked={unit: {"off_at": start+stop_at, "mode": "cool"}})
+        return local["coast"]
+
+    def test_stop_from_running_records_how_far_the_zone_keeps_moving_once(self):
+        local = {}
+        lounge = {"lounge": [[-200, 24.4], [100, 24.2], [400, 24.0], [700, 23.9], [1000, 24.1], [1300, 23.5]]}
+        for now in (0, 60, 120):
+            self.cycle(local, now, modes={"living": "cool"}, watts={"living": 600}, points=lounge)
+        stop = {"living": {"off_at": 150, "mode": "cool"}}
+        self.assertEqual(self.cycle(local, 500, parked=stop, points=lounge)["living"]["modes"], {})
+
+        learned = self.cycle(local, 1010, parked=stop, points=lounge)["living"]["modes"]["cool"]
+
+        # Turned back by 0.2℃ at 1000 s, 0.3℃ past the last report before the stop.
+        self.assertEqual((learned["coast"], learned["spread"], learned["samples"], learned["at"]), (0.3, 0.0, 1, 150))
+        self.assertEqual(self.cycle(local, 1400, parked=stop, points=lounge)["living"]["modes"]["cool"]["samples"], 1)
+
+    def test_window_ends_when_another_unit_starts_and_disturbed_or_unproven_stops_are_skipped(self):
+        sleep = [[-900, 24.5], [100, 24.2], [400, 24.1], [700, 23.6]]
+        start = {"room": "living", "kind": "mode", "value": "cool", "proxy_at": 500, "before": ["off", 26, "auto"]}
+        local = {}
+        for now in (0, 60, 120):
+            self.cycle(local, now, modes={"bedroom": "cool"}, watts={"bedroom": 400}, points={"sleep": sleep})
+        self.cycle(local, 510, modes={"living": "cool"}, parked={"bedroom": {"off_at": 150, "mode": "cool"}},
+                   points={"sleep": sleep}, actions=[start])
+        self.assertEqual(local["coast"]["bedroom"]["modes"]["cool"]["coast"], 0.1)
+
+        cases = {"living ran meanwhile": dict(others={"living": 600}),
+                 "eased before the stop": dict(stop_at=300),
+                 "stale reference": dict(reference=(-900, 24.5))}
+        for name, case in cases.items():
+            with self.subTest(name):
+                local = {}
+                self.run_and_stop(local, 0, [24.0, 23.9], unit="bedroom", zone="sleep", **case)
+                self.assertEqual(local["coast"]["bedroom"]["modes"], {})
+                self.assertEqual(local["coast"]["bedroom"]["off_at"], case.get("stop_at", 150))
+        self.run_and_stop(local, 3000, [24.0, 23.9], unit="bedroom", zone="sleep", others={"living": 100})
+        self.assertEqual(local["coast"]["bedroom"]["modes"]["cool"]["coast"], 0.3)
+
+    def test_restart_within_the_window_still_counts_the_reports_before_it(self):
+        lounge = {"lounge": [[100, 24.2], [400, 24.0], [700, 23.6]]}
+        start = {"room": "living", "kind": "mode", "value": "cool", "proxy_at": 450, "before": ["off", 26, "auto"]}
+        for name, actions in (("by the controller", [start]), ("by hand", [])):
+            with self.subTest(name):
+                local = {}
+                for now in (0, 60, 120):
+                    self.cycle(local, now, modes={"living": "cool"}, watts={"living": 600}, points=lounge)
+                self.cycle(local, 200, parked={"living": {"off_at": 150, "mode": "cool"}}, points=lounge)
+
+                self.cycle(local, 460, modes={"living": "cool"}, points=lounge, actions=actions)
+
+                self.assertEqual(local["coast"]["living"]["modes"]["cool"]["coast"], 0.2)
+                self.assertNotIn("pending", local["coast"]["living"])
+
+    def test_a_reused_running_report_does_not_extend_eligibility(self):
+        lounge = {"lounge": [[100, 24.2], [400, 24.0], [700, 24.2]]}
+        stop = {"living": {"off_at": 200, "mode": "cool"}}
+        for last, counted in ((110, True), (0, False)):
+            with self.subTest(last_running_report=last):
+                local = {}
+                self.cycle(local, 0, modes={"living": "cool"}, watts={"living": 600}, points=lounge, report=0)
+                self.cycle(local, 115, modes={"living": "cool"}, watts={"living": 600}, points=lounge, report=last)
+                self.cycle(local, 200, parked=stop, points=lounge)
+                self.cycle(local, 1300, parked=stop, points=lounge)
+                self.assertEqual("cool" in local["coast"]["living"]["modes"], counted)
+
+    def test_a_peer_that_ran_during_the_window_disturbs_it_even_after_running_again(self):
+        sleep = {"sleep": [[100, 24.2], [400, 23.6], [700, 23.4]]}
+        stop = {"bedroom": {"off_at": 150, "mode": "cool"}}
+        local = {}
+        for now in (0, 60, 120):
+            self.cycle(local, now, modes={"bedroom": "cool"}, watts={"bedroom": 400}, points=sleep)
+        for now in (200, 260):
+            self.cycle(local, now, modes={"living": "cool"}, watts={"living": 600}, parked=stop, points=sleep)
+        for now in range(400, 1100, 100):
+            self.cycle(local, now, parked=stop, points=sleep)
+
+        # The living unit runs again as the window closes, replacing its earlier run.
+        self.cycle(local, 1150, modes={"living": "cool"}, watts={"living": 600}, parked=stop, points=sleep)
+
+        self.assertEqual(local["coast"]["living"]["run"][1], 1140)
+        self.assertEqual((local["coast"]["bedroom"]["modes"], local["coast"]["bedroom"]["off_at"]), ({}, 150))
+
+    def test_a_restart_by_hand_ends_the_window_when_the_mode_changed(self):
+        lounge = {"lounge": [[100, 24.2], [250, 24.0], [400, 23.6]]}
+        local = {}
+        for now in (0, 60, 120):
+            self.cycle(local, now, modes={"living": "cool"}, watts={"living": 600}, points=lounge)
+        self.cycle(local, 200, parked={"living": {"off_at": 150, "mode": "cool"}}, points=lounge)
+
+        # Restarted at 300 s, first seen running at 460 s.
+        self.cycle(local, 460, modes={"living": "cool"}, points=lounge, changed=300)
+
+        self.assertEqual(local["coast"]["living"]["modes"]["cool"]["coast"], 0.2)
+
+    def test_a_new_zone_definition_drops_the_pending_stop(self):
+        lounge = {"lounge": [[100, 24.2], [400, 23.9], [700, 23.8]]}
+        stop = {"living": {"off_at": 150, "mode": "cool"}}
+        local = {}
+        for now in (0, 60, 120):
+            self.cycle(local, now, modes={"living": "cool"}, watts={"living": 600}, points=lounge)
+        self.cycle(local, 200, parked=stop, points=lounge)
+        self.cycle(local, 300, parked=stop, points=lounge, version="v2")
+        self.assertEqual((local["coast"]["living"].get("pending"), local["coast"]["living"]["off_at"]), (None, 150))
+        self.cycle(local, 1300, parked=stop, points=lounge, version="v2")
+        self.assertEqual(local["coast"]["living"]["modes"], {})
+
+    def test_the_margin_applies_only_while_the_unit_draws_running_power(self):
+        local = {"coast": {"living": {"run": ["cool", 900, 1000], "modes": {
+            "cool": {"definition": "v1", "coast": 0.1, "spread": 0.1, "samples": 3, "at": 0}}}}}
+        self.assertAlmostEqual(zone_control.running_coast(local, "living", "cool", 1100), 0.2)
+        self.assertEqual(zone_control.running_coast(local, "living", "cool", 1200), 0.0)
+        self.assertEqual(zone_control.running_coast(local, "living", "heat", 1100), 0.0)
+        self.assertEqual(zone_control.running_coast(local, "bedroom", "cool", 1100), 0.0)
+
+    def test_mean_and_spread_of_three_stops_give_the_margin(self):
+        local = {}
+        for start, after in ((0, [24.0, 24.2]), (2000, [24.2, 24.4]), (4000, [24.0, 23.9, 24.1])):
+            self.run_and_stop(local, start, after)
+        entry = local["coast"]["living"]["modes"]["cool"]
+        self.assertEqual((entry["coast"], entry["spread"], entry["samples"]), (0.167, 0.2, 3))
+        self.assertAlmostEqual(zone_control.coast_margin(local, "living", "cool"), 0.367)
+
+    def test_margin_needs_three_stops_and_entries_follow_the_zone_definition(self):
+        def entry(samples):
+            return {"definition": "v1", "coast": 0.17, "spread": 0.11, "samples": samples, "at": 0}
+        self.assertEqual(zone_control.coast_margin({"coast": {"living": {"modes": {"cool": entry(2)}}}}, "living", "cool"), 0.0)
+        self.assertAlmostEqual(zone_control.coast_margin({"coast": {"living": {"modes": {"cool": entry(3)}}}}, "living", "cool"), 0.28)
+        self.assertEqual(zone_control.coast_margin({}, "living", "heat"), 0.0)
+        local = {"coast": {"living": {"modes": {"cool": entry(3)}}, "removed": {"modes": {"cool": entry(5)}}}}
+        self.cycle(local, 0)
+        self.assertEqual(local["coast"]["living"]["modes"]["cool"]["samples"], 3)
+        self.assertNotIn("removed", local["coast"])
+        self.cycle(local, 20, version="v2")
+        self.assertEqual(local["coast"]["living"]["modes"], {})
 
 
 if __name__ == "__main__":

@@ -192,6 +192,18 @@ class DashboardCollectorTests(unittest.TestCase):
         self.assertEqual(actuator["learned_offsets"]["cool"], {"offset": 1.65, "low": 1.3, "high": 2.0, "bound": 1.3})
         self.assertEqual(actuator["learned_offsets"]["heat"]["offset"], None)
 
+    def test_learned_coast_is_shown_on_the_actuator(self):
+        from dashboard.collector import DEFAULT_POLICY, _build_actuators
+
+        journal = {"closed_loop": {"coast": {"living": {"run": ["cool", 1, 2], "modes": {
+            "cool": {"definition": "v", "coast": 0.168, "spread": 0.111, "samples": 6, "at": 900},
+            "heat": {"definition": "v", "coast": 0.1, "spread": 0.0, "samples": 2, "at": 800}}}}}}
+        actuator = _build_actuators({"living": {"name": "Living room"}}, {"living": {"mode_reported": "cool"}}, {},
+                                    journal, {}, None, None, DEFAULT_POLICY, 1000)[0]
+        self.assertEqual(actuator["learned_coast"], {
+            "cool": {"coast": 0.168, "spread": 0.111, "samples": 6, "active": True},
+            "heat": {"coast": 0.1, "spread": 0.0, "samples": 2, "active": False}})
+
     def test_queued_transaction_initial_safety_easing_and_reversal_initial(self):
         with TemporaryDirectory() as tmp:
             paths = self._empty_paths(Path(tmp))

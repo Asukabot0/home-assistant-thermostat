@@ -1026,6 +1026,13 @@
             : `设温偏置(${mKey}): 学习中`;
         footerTags.appendChild(el("span", { class: "badge badge-muted mono", text }));
       }
+      for (const [mKey, cVal] of Object.entries(a.learned_coast || {})) {
+        if (cVal.coast === null || cVal.coast === undefined) continue;
+        const text = cVal.active
+          ? `停机惯性(${mKey}): ${cVal.coast.toFixed(2)}±${(cVal.spread ?? 0).toFixed(2)}℃（${cVal.samples} 次）`
+          : `停机惯性(${mKey}): 学习中（${cVal.samples ?? 0} 次，未生效）`;
+        footerTags.appendChild(el("span", { class: "badge badge-muted mono", text }));
+      }
       if (a.shadow_latest?.within_comfort_pct !== null && a.shadow_latest?.within_comfort_pct !== undefined) {
         footerTags.appendChild(
           el("span", {

@@ -24,6 +24,7 @@ POWER_REPORT_GAP_SECONDS = 120
 TEMP_EPSILON = 1e-6
 ACTIVE_MODES = frozenset({"heat", "cool"})
 DIRECTION = {"heat": 1, "cool": -1}
+COAST_MIN_SAMPLES = 3
 
 DEFAULT_POLICY: dict[str, Any] = {
     "ideal_band": 0.5,
@@ -968,6 +969,7 @@ def _build_actuators(
     closed_loop = journal.get("closed_loop") if isinstance(journal.get("closed_loop"), dict) else {}
     maintenance = closed_loop.get("maintenance") if isinstance(closed_loop.get("maintenance"), dict) else {}
     offsets = closed_loop.get("setpoint_offset") if isinstance(closed_loop.get("setpoint_offset"), dict) else {}
+    coasts = closed_loop.get("coast") if isinstance(closed_loop.get("coast"), dict) else {}
     output_evidence = control.get("output_evidence") if isinstance(control.get("output_evidence"), dict) else {}
     risks_map = control.get("risks") if isinstance(control.get("risks"), dict) else {}
     obs_after = control.get("observations_after") if isinstance(control.get("observations_after"), dict) else {}
@@ -1121,6 +1123,12 @@ def _build_actuators(
                 for mode, entry in ((offsets.get(room) or {}).get("modes") or {}).items()
                 if isinstance(entry, dict)
             } if isinstance(offsets.get(room), dict) else {},
+            "learned_coast": {
+                mode: dict({key: _num(entry.get(key)) for key in ("coast", "spread", "samples")},
+                           active=(_num(entry.get("samples")) or 0) >= COAST_MIN_SAMPLES)
+                for mode, entry in ((coasts.get(room) or {}).get("modes") or {}).items()
+                if isinstance(entry, dict)
+            } if isinstance(coasts.get(room), dict) else {},
             "energy_score_wh_per_c": _num(energy_scores.get(room)),
             "shadow_latest": shadow_latest,
         })
