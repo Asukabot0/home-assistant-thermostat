@@ -24,6 +24,7 @@ POWER_REPORT_GAP_SECONDS = 120
 TEMP_EPSILON = 1e-6
 ACTIVE_MODES = frozenset({"heat", "cool"})
 DIRECTION = {"heat": 1, "cool": -1}
+COAST_MIN_SAMPLES = 3
 
 DEFAULT_POLICY: dict[str, Any] = {
     "ideal_band": 0.5,
@@ -1123,7 +1124,8 @@ def _build_actuators(
                 if isinstance(entry, dict)
             } if isinstance(offsets.get(room), dict) else {},
             "learned_coast": {
-                mode: {key: _num(entry.get(key)) for key in ("coast", "spread", "samples")}
+                mode: dict({key: _num(entry.get(key)) for key in ("coast", "spread", "samples")},
+                           active=(_num(entry.get("samples")) or 0) >= COAST_MIN_SAMPLES)
                 for mode, entry in ((coasts.get(room) or {}).get("modes") or {}).items()
                 if isinstance(entry, dict)
             } if isinstance(coasts.get(room), dict) else {},
