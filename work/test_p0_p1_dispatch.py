@@ -2,6 +2,7 @@
 from contextlib import ExitStack, closing
 from copy import deepcopy
 import json
+import logging
 from pathlib import Path
 import sqlite3
 import sys
@@ -21,6 +22,17 @@ from steady_learning import initial_setpoint
 
 TICK = 12000
 NOW = TICK + 10
+
+
+class AuditRecords(logging.Handler):
+    """Keep the encoded audit records, so every audit call in a test builds its real record."""
+
+    def __init__(self):
+        super().__init__(logging.INFO)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(json.loads(record.getMessage()))
 
 
 class DispatchTests(unittest.TestCase):
@@ -43,6 +55,14 @@ class DispatchTests(unittest.TestCase):
         stack.enter_context(patch.object(pilot_gate, "time", side_effect=lambda: self.now))
         stack.enter_context(patch.object(pilot, "publish"))
         stack.enter_context(patch.object(pilot, "room_feedback", side_effect=self.feedback))
+        self.audited = AuditRecords()
+        level, propagate = pilot.AUDIT.level, pilot.AUDIT.propagate
+        pilot.AUDIT.setLevel(logging.INFO)
+        pilot.AUDIT.propagate = False
+        pilot.AUDIT.addHandler(self.audited)
+        self.addCleanup(pilot.AUDIT.removeHandler, self.audited)
+        self.addCleanup(setattr, pilot.AUDIT, "propagate", propagate)
+        self.addCleanup(pilot.AUDIT.setLevel, level)
 
     def feedback(self, call, room):
         return deepcopy(self.live[room])
@@ -767,6 +787,25 @@ class DispatchTests(unittest.TestCase):
         self.assertEqual(len(self.calls), calls+1)
         self.assertEqual((retried["commands"][-1]["purpose"], retried["commands"][-1]["value"]),
                          ("energy_start", "heat"))
+
+    def test_failed_start_is_audited_and_the_cycle_finishes(self):
+        # 2026-11-29 03:24 (+08): the audit of a failed start raised TypeError on its "at" field, every
+        # cycle aborted for about nine minutes and the start was then taken for an external change.
+        self.start_parked_living()
+        state = self.revert_living_to_off()
+        self.assertEqual(state["start_failures"]["living"]["count"], 1)
+        self.assertNotIn("living", state.get("external_overrides", {}))
+        event = next(r for r in self.audited.records if r["event"] == "start_unverified")
+        self.assertEqual((event["room"], event["count"], event["mode"], event["retry_at"], event["at"]),
+                         ("living", 1, "heat", self.now+900, self.now))
+        self.assertIn("cycle", [r["event"] for r in self.audited.records if r["at"] == self.now])
+
+    def test_audit_keeps_its_own_keys_when_a_field_shares_their_name(self):
+        with patch.dict(pilot.RELEASE, commit="c"*40):
+            pilot.audit("fixture", at=1, commit="d"*40, value=2)
+        record = self.audited.records[-1]
+        self.assertEqual((record["event"], record["at"], record["commit"], record["value"]),
+                         ("fixture", self.now, "c"*40, 2))
 
     def test_repeated_unpowered_starts_hold_retries_for_a_bounded_time(self):
         self.start_parked_living(failures={"living": {"count": 2, "at": NOW-2000, "mode": "heat",

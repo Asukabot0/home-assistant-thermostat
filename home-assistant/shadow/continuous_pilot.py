@@ -79,7 +79,10 @@ def configure_audit():
 
 def audit(event, **fields):
     if AUDIT.isEnabledFor(logging.INFO):
-        AUDIT.info(encode(dict(at=time(), event=event, **RELEASE, **fields)))
+        record = dict(at=time(), event=event, **RELEASE)
+        # A field named like one of the record's own keys must not abort the control cycle.
+        record.update((key, value) for key, value in fields.items() if key not in record)
+        AUDIT.info(encode(record))
 
 
 def audit_error(event, error, **fields):
@@ -215,7 +218,8 @@ def reconcile_report(state, room, values, now):
             entry["retry_at"] = now + reconcile_setting("start_retry_backoff_seconds") * 2**(count-1)
         failures[room] = entry
         park_from_report(state, room, values, last["value"], last["proxy_at"])
-        audit("start_unverified", room=room, previous=previous, reported=signature, **entry)
+        audit("start_unverified", room=room, previous=previous, reported=signature,
+              **{key: value for key, value in entry.items() if key != "at"})
         return
     overrides[room] = {"at": now, "until": now + reconcile_setting("external_override_seconds"),
                        "previous": previous, "reported": signature}
