@@ -10,7 +10,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
-from math import isfinite
+from math import ceil, floor, isfinite
 import os
 from pathlib import Path
 import sqlite3
@@ -300,6 +300,20 @@ def _initial_safety_setting(mode: str, setting: float | None, target: float | No
     return max(bounds[0], min(bounds[1], round(target)))
 
 
+def _resting_setting(room: str, mode: str, target: float | None, closed_loop: dict[str, Any]) -> float | None:
+    """Mirror of `zone_control.resting_setting`: target plus the learned offset, or beyond the running bound."""
+    entry = (((closed_loop.get("setpoint_offset") or {}).get(room) or {}).get("modes") or {}).get(mode)
+    if not isinstance(entry, dict) or target is None:
+        return None
+    offset, bound = _num(entry.get("offset")), _num(entry.get("bound"))
+    if offset is not None:
+        return target + offset
+    if bound is not None:
+        edge = target + bound
+        return float(floor(edge) + 1 if mode == "cool" else ceil(edge) - 1)
+    return None
+
+
 def _learned_initial(
     room: str,
     mode: str,
@@ -313,7 +327,8 @@ def _learned_initial(
     if bounds is None or target is None:
         return None
     learned = (closed_loop.get("maintenance") or {}).get(room, {}).get(mode)
-    chosen = float(round(target))
+    resting = _resting_setting(room, mode, target, closed_loop)
+    chosen = float(round(target if resting is None else resting))
     step = _num(policy.get("ordinary_step")) or 1.0
     if (
         isinstance(learned, dict)
@@ -951,6 +966,7 @@ def _build_actuators(
     parked_map = journal.get("parked") if isinstance(journal.get("parked"), dict) else {}
     closed_loop = journal.get("closed_loop") if isinstance(journal.get("closed_loop"), dict) else {}
     maintenance = closed_loop.get("maintenance") if isinstance(closed_loop.get("maintenance"), dict) else {}
+    offsets = closed_loop.get("setpoint_offset") if isinstance(closed_loop.get("setpoint_offset"), dict) else {}
     output_evidence = control.get("output_evidence") if isinstance(control.get("output_evidence"), dict) else {}
     risks_map = control.get("risks") if isinstance(control.get("risks"), dict) else {}
     obs_after = control.get("observations_after") if isinstance(control.get("observations_after"), dict) else {}
@@ -1099,6 +1115,11 @@ def _build_actuators(
             "risks": risks_map.get(room) if isinstance(risks_map.get(room), list) else [],
             "observations_after": obs_after.get(room) if isinstance(obs_after.get(room), dict) else {},
             "learned_maintenance": maintenance.get(room) if isinstance(maintenance.get(room), dict) else {},
+            "learned_offsets": {
+                mode: {key: _num(entry.get(key)) for key in ("offset", "low", "high", "bound")}
+                for mode, entry in ((offsets.get(room) or {}).get("modes") or {}).items()
+                if isinstance(entry, dict)
+            } if isinstance(offsets.get(room), dict) else {},
             "energy_score_wh_per_c": _num(energy_scores.get(room)),
             "shadow_latest": shadow_latest,
         })
