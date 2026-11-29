@@ -603,7 +603,8 @@ def _recent_reversals(commands: Any, room: str, since: float, target: float | No
     starts = [action for action in (commands if isinstance(commands, list) else ())
               if isinstance(action, dict) and action.get("room") == room and action.get("status") == "proxy_echo"
               and action.get("kind") == "mode" and action.get("value") in ACTIVE_MODES]
-    if starts and target is not None and _num(starts[-1].get("target_at_send")) != target:
+    sent = _num(starts[-1].get("target_at_send")) if starts else None
+    if sent is not None and target is not None and sent != target:
         return 0
     count = 0
     for previous, action in zip(starts, starts[1:]):

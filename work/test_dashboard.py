@@ -162,6 +162,16 @@ class DashboardCollectorTests(unittest.TestCase):
         self.assertEqual((legacy["reversal_rule"], legacy["reversal_required_s"], legacy["reversal_remaining_s"]),
                          ("since_start", 3600, 1600))
 
+    def test_recent_reversals_need_a_known_target_at_send_to_be_exempt(self):
+        from dashboard.collector import _recent_reversals
+
+        def start(value, at, target=24):
+            return {"room": "living", "status": "proxy_echo", "kind": "mode", "value": value, "proxy_at": at,
+                    "target_at_send": target}
+        history = [start("heat", 15000), start("cool", 16000)]
+        self.assertEqual(_recent_reversals(history + [start("heat", 19000, target=None)], "living", 10000, 24), 2)
+        self.assertEqual(_recent_reversals(history + [start("heat", 19000, target=23)], "living", 10000, 24), 0)
+
     def test_queued_transaction_initial_safety_easing_and_reversal_initial(self):
         with TemporaryDirectory() as tmp:
             paths = self._empty_paths(Path(tmp))

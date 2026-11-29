@@ -1062,17 +1062,19 @@ class LearnedResponseAndReversalTests(unittest.TestCase):
                   dict(start("cool",3500),status="unconfirmed"),dict(start("heat",3600),room="study")]
         self.assertEqual(reversals(commands,"living",0),2)
         self.assertEqual(reversals(commands,"living",2500),1)
-        trace={"zones":{"lounge":{"qualified":True,"direction":"cool","evidence_from":20000,"target":24}},
+        trace={"zones":{"lounge":{"qualified":True,"direction":"cool","evidence_from":20000,"target":24,"at":21400}},
                "action_scopes":{"living":{"zone":"lounge"}}}
         parked={"off_at":20300,"mode":"heat"}
         waiting="等待停机后重新确认的反向需求"
         once=[start("heat",15000),start("cool",16000)]
         thrice=[start("cool",14000),start("heat",15000),start("cool",16000),start("heat",17000)]
         retargeted=[start("heat",15000),start("cool",16000),start("heat",19000,target=23)]
+        unknown=[start("heat",15000),start("cool",16000),start("heat",19000,target=None)]
         for history, now, expected in (([],21499,waiting),([],21500,None),
                                        (once,22699,"近期已换向 1 次，延长停机后的反向需求确认"),(once,22700,None),
                                        (thrice,23899,"近期已换向 3 次，延长停机后的反向需求确认"),(thrice,23900,None),
-                                       ([start("heat",1000),start("cool",2000)],21500,None),(retargeted,21500,None)):
+                                       ([start("heat",1000),start("cool",2000)],21500,None),(retargeted,21500,None),
+                                       (unknown,21500,"近期已换向 2 次，延长停机后的反向需求确认")):
             with self.subTest(history=len(history),now=now):
                 self.assertEqual(reversal_wait("living","cool",24,parked,now,{"commands":history},trace,self.topology,POLICY),
                                  expected)
@@ -1082,8 +1084,9 @@ class LearnedResponseAndReversalTests(unittest.TestCase):
                          "近期已换向 1 次，延长停机后的反向需求确认")
         self.assertEqual(reversal_wait("living","cool",None,parked,22699,{"commands":once},trace,self.topology,POLICY),
                          "近期已换向 1 次，延长停机后的反向需求确认")
-        for zone in ({"qualified":False,"direction":"cool","evidence_from":20000,"target":24},
-                     {"qualified":True,"direction":"heat","evidence_from":20000,"target":24}):
+        for zone in ({"qualified":False,"direction":"cool","evidence_from":20000,"target":24,"at":21400},
+                     {"qualified":True,"direction":"heat","evidence_from":20000,"target":24,"at":21400},
+                     {"qualified":True,"direction":"cool","evidence_from":20000,"target":24,"at":20200}):
             with self.subTest(zone=zone):
                 self.assertEqual(reversal_wait("living","cool",24,parked,30000,{"commands":[]},
                                                dict(trace,zones={"lounge":zone}),self.topology,POLICY),waiting)

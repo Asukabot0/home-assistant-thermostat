@@ -462,19 +462,22 @@ def reversal_wait(room, mode, target, parked, now, state, trace, topology, polic
     coast of the unit's last run is observed first. Each reversal of the unit in
     the last `reversal_memory_seconds` doubles that time, up to
     `reversal_backoff_max_seconds`, unless the unit's own thermostat target,
-    the source of `target_at_send`, changed since its last start: that reversal
-    is asked for, not hunting.
+    the source of `target_at_send`, is known to have changed since its last
+    start: that reversal is asked for, not hunting. Each zone must also have
+    reported since the stop.
     """
     limits = {key: policy.get(key, value) for key, value in REVERSAL_DEFAULTS.items()}
     last = next((a for a in reversed(state["commands"]) if a["room"] == room and a["status"] == "proxy_echo"
                  and a["kind"] == "mode" and a["value"] in ACTIVE), None)
-    retargeted = last is not None and target is not None and last.get("target_at_send") != target
+    sent = last.get("target_at_send") if last is not None else None
+    retargeted = sent is not None and target is not None and sent != target
     count = 0 if retargeted else reversals(state["commands"], room, now-limits["reversal_memory_seconds"])
     required = min(policy["tracking_dwell_seconds"]*2**count, limits["reversal_backoff_max_seconds"])
     keys = {topology["actuators"][room]["zone"], (trace["action_scopes"].get(room) or {}).get("zone")} - {None}
     for key in sorted(keys):
         zone = trace["zones"].get(key)
         if (zone is None or not zone["qualified"] or zone["direction"] != mode
+                or zone["at"] is None or zone["at"] <= parked["off_at"]
                 or now-max(zone["evidence_from"] or now, parked["off_at"]) < required):
             return f"近期已换向 {count} 次，延长停机后的反向需求确认" if count else "等待停机后重新确认的反向需求"
     return None
