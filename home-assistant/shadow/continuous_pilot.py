@@ -551,6 +551,7 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
         mode = live[room]["adapter"]["mode"]
         current = live[room]["adapter"]["setpoint"]
         target = live[room]["signature"][4]
+        overdue = False
         if (mode != batch["mode"] or need != mode
                 or (state.get("gentle") is not None and state["gentle"]["unit"] != room)):
             continue
@@ -567,6 +568,7 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
                        assistance_initial(mode, home_zone, ROOMS[room]["soft_limits"][mode],
                                           resting=resting_setting(room, mode, home_zone, state["closed_loop"])))
             target = home_zone["target"]
+            overdue = zone.get("report_overdue") or home_zone.get("report_overdue")
             trace["feasible"].setdefault(zone_name, []).append(room)
             trace["action_scopes"][room] = dict(binding, before_c=zone["measured"], at=zone["at"])
         else:
@@ -579,6 +581,9 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
             if need != mode or TOPOLOGY is None and any(live[peer]["adapter"]["mode"] not in {mode, "off", "fan_only"}
                                    for peer in connected - {room}):
                 details[room]["status"] = "等待本模式的全屋需求并确认无反向设备"
+                continue
+            if overdue:
+                details[room]["status"] = "测点超过常规间隔未上报，暂缓加强初值"
                 continue
         member.update(initial=initial, target=target)
         if initial == current:

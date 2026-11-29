@@ -932,6 +932,27 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
         last=home["commands"][-1]
         self.assertEqual((last["purpose"],last["value"],last["control"]["zone"]),("zone_strengthen",24,"lounge"))
 
+    def test_overdue_lounge_report_holds_a_stronger_initial_setting(self):
+        for typical, sent in ((None, True), (298, False)):
+            with self.subTest(typical=typical):
+                self.reset()
+                self.scene(bed=("off",24,24.0,8),lounge=("off",25,24.8,8),study=("off",24,24.0,8))
+                if typical:
+                    self.h.update_state(closed_loop={"report_interval":{"lounge":{
+                        "definition":self.topology["zone_versions"]["lounge"],"last":None,
+                        "intervals":[typical]*6,"typical":typical,"slow":typical}}})
+                started=self.qualify(bed=24.0,lounge=24.8,study=24.0)
+                self.assertEqual([(a["room"],a["purpose"]) for a in started["commands"]],[("living","energy_start")])
+
+                held=self.run_cycle(800,bed=24.0,study=24.0,cache=("living",))
+
+                self.assertEqual(("reversal_initial",24) in [(a["purpose"],a["value"]) for a in held["commands"]],sent)
+                self.assertEqual(self.trace()["zones"]["lounge"]["report_overdue"],not sent)
+                if not sent:
+                    self.assertEqual(self.status("living"),"测点超过常规间隔未上报，暂缓加强初值")
+                    resumed=self.run_cycle(60,bed=24.0,lounge=24.6,study=24.0)
+                    self.assertIn(("reversal_initial",24),[(a["purpose"],a["value"]) for a in resumed["commands"]])
+
     def test_home_start_uses_the_learned_resting_setting(self):
         # The living unit idled above setting minus lounge reading of 2.2℃ and still ran at 1.2℃.
         for run, initial in ((None, 24), ({1.2: 10}, 26)):
