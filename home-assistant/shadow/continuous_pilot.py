@@ -484,9 +484,12 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
         if TOPOLOGY is not None:
             binding = member.get("control") or {}
             home_zone = trace["zones"][home]
-            invalid = (zone_name != trace["owner"] or binding.get("definition") != TOPOLOGY["action_versions"][room]
+            unassigned = zone_name != trace["owner"] or room not in trace["feasible"].get(zone_name, ())
+            # An overdue report holds the allocation back; the start keeps its initial setting for the next report.
+            overdue = zone.get("report_overdue") or home_zone.get("report_overdue")
+            invalid = (unassigned and not overdue or binding.get("definition") != TOPOLOGY["action_versions"][room]
                        or binding.get("source_version") != zone["source_version"] or binding.get("target") != zone["target"]
-                       or not zone["qualified"] or zone["direction"] != mode or room not in trace["feasible"].get(zone_name, ())
+                       or not zone["qualified"] or zone["direction"] != mode
                        or (zone_name != home and not allows_assistance(home_zone, mode)))
             target = home_zone["target"]
         if invalid:
@@ -552,24 +555,25 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
         current = live[room]["adapter"]["setpoint"]
         target = live[room]["signature"][4]
         overdue = False
-        if (mode != batch["mode"] or need != mode
-                or (state.get("gentle") is not None and state["gentle"]["unit"] != room)):
-            continue
         if TOPOLOGY is not None:
             binding = member.get("control") or {}
             zone_name = binding.get("zone")
             zone = trace["zones"].get(zone_name)
-            if (zone is None or zone_name != trace["owner"] or not zone["qualified"]
+            home_zone = trace["zones"][TOPOLOGY["actuators"][room]["zone"]]
+            # An overdue zone is not allocated; its start may still ease to a weaker initial setting.
+            overdue = zone is not None and bool(zone.get("report_overdue") or home_zone.get("report_overdue"))
+        if (mode != batch["mode"] or need != mode and not overdue
+                or (state.get("gentle") is not None and state["gentle"]["unit"] != room)):
+            continue
+        if TOPOLOGY is not None:
+            if (zone is None or zone_name != trace["owner"] and not overdue or not zone["qualified"]
                     or zone["source_version"] != binding.get("source_version") or zone["target"] != binding.get("target")):
                 continue
-            home_zone = trace["zones"][TOPOLOGY["actuators"][room]["zone"]]
             initial = (learned_initial(room, mode, home_zone, state["closed_loop"], ROOMS[room]["soft_limits"][mode])
                        if zone_name == home_zone["key"] else
                        assistance_initial(mode, home_zone, ROOMS[room]["soft_limits"][mode],
                                           resting=resting_setting(room, mode, home_zone, state["closed_loop"])))
             target = home_zone["target"]
-            overdue = zone.get("report_overdue") or home_zone.get("report_overdue")
-            trace["feasible"].setdefault(zone_name, []).append(room)
             trace["action_scopes"][room] = dict(binding, before_c=zone["measured"], at=zone["at"])
         else:
             initial = recovery_initial(room, mode, live, readings[room], state, ROOMS)
@@ -578,13 +582,15 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
         if initial is None:
             continue
         if initial != current and increases_output(mode, current, initial):
+            if overdue:
+                details[room]["status"] = "测点超过常规间隔未上报，暂缓加强初值"
+                continue
             if need != mode or TOPOLOGY is None and any(live[peer]["adapter"]["mode"] not in {mode, "off", "fan_only"}
                                    for peer in connected - {room}):
                 details[room]["status"] = "等待本模式的全屋需求并确认无反向设备"
                 continue
-            if overdue:
-                details[room]["status"] = "测点超过常规间隔未上报，暂缓加强初值"
-                continue
+        if TOPOLOGY is not None and room not in trace["feasible"].setdefault(zone_name, []):
+            trace["feasible"][zone_name].append(room)
         member.update(initial=initial, target=target)
         if initial == current:
             member["phase"] = "done"

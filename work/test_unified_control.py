@@ -932,6 +932,46 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
         last=home["commands"][-1]
         self.assertEqual((last["purpose"],last["value"],last["control"]["zone"]),("zone_strengthen",24,"lounge"))
 
+    def learned_interval(self, zone, typical):
+        return {"report_interval":{zone:{"definition":self.topology["zone_versions"][zone],"last":None,
+                                         "intervals":[typical]*6,"typical":typical,"slow":typical}}}
+
+    def test_an_overdue_zone_does_not_hold_the_allocation_from_a_zone_that_can_act(self):
+        # The lounge is further off target, but its reading is overdue.
+        for typical, started in ((None,("living","lounge")),(298,("study","office"))):
+            with self.subTest(typical=typical):
+                self.reset()
+                self.scene(bed=("off",24,24.0,8),lounge=("off",24,25.6,8),study=("off",24,25.0,8))
+                if typical:
+                    self.h.update_state(closed_loop=self.learned_interval("lounge",typical))
+                for seconds in (0,600,600):
+                    self.run_cycle(seconds,bed=24.0,lounge=25.6,study=25.0)
+
+                state=self.run_cycle(800,bed=24.0,study=25.0,cache=("living",))
+
+                self.assertEqual([(a["room"],a["purpose"],a["control"]["zone"]) for a in state["commands"]],
+                                 [(started[0],"energy_start",started[1])])
+                if typical:
+                    self.assertEqual(self.trace()["zones"]["lounge"]["reason"],"report_overdue")
+
+    def test_an_overdue_zone_does_not_make_an_opposing_unit_yield(self):
+        for typical in (None,200):
+            with self.subTest(typical=typical):
+                self.reset()
+                self.scene(bed=("heat",22,23.6,300),lounge=("off",24,24.0,8),study=("off",24,25.2,8))
+                if typical:
+                    self.h.update_state(closed_loop=self.learned_interval("office",typical))
+                for seconds in (0,600,600):
+                    self.run_cycle(seconds)
+
+                state=self.run_cycle(600,cache=("study",))
+
+                purposes=[(a["room"],a["purpose"]) for a in state["commands"]]
+                trace=self.trace()
+                self.assertEqual(("bedroom","handoff_reduce") in purposes,typical is None)
+                self.assertEqual(trace["conflict"],typical is None)
+                self.assertEqual(trace["owner"],"office" if typical is None else "sleep")
+
     def test_overdue_lounge_report_holds_a_stronger_initial_setting(self):
         for typical, sent in ((None, True), (298, False)):
             with self.subTest(typical=typical):

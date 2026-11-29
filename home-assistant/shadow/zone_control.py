@@ -1146,17 +1146,23 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                        and not any(x["reason"] != "peer_near_boundary"
                                    for x in peer_risk(r, key, zones[key]["direction"], zones, topology, policy, gated))]
                 for key in demands}
-    contest = len({zones[key]["direction"] for key in demands}) > 1
+    # Equipment cannot strengthen on an overdue reading, so such a zone neither
+    # takes the allocation from zones that can act nor starts a handoff.
+    actionable = {key: [r for r in rooms if not (zones[key]["report_overdue"] or zones[units[r]["zone"]]["report_overdue"])]
+                  for key, rooms in feasible.items()}
+    stale = {key for key in demands if zones[key]["report_overdue"] or feasible[key] and not actionable[key]}
+    electable = [key for key in demands if key not in stale]
+    contest = len({zones[key]["direction"] for key in electable}) > 1
     blocked = {}
     contender = local.get("owner")
     if contest:
-        options, blocked = conflict_options(demands,modes,live,readings,feasible,zones,output,control_ready,topology,
+        options, blocked = conflict_options(electable,modes,live,readings,actionable,zones,output,control_ready,topology,
                                             configurations,state["parked"],now,policy)
-        owner = contest_owner(demands,options,local,actions,zones,now,policy)
+        owner = contest_owner(electable,options,local,actions,zones,now,policy)
         handoff = handoff_step(owner,options.get(owner),zones,modes,live,readings,actions,ready,topology,local,now,policy)
         elected = options[owner][0] if owner is not None else None
     else:
-        owner = next((key for key in demands if feasible[key]),None)
+        owner = next((key for key in electable if feasible[key]),None)
         # Once an off is in the journal its low-power gate remains in force,
         # even when the two-sided intent no longer qualifies for this plan.
         local.pop("handoff",None)
@@ -1175,6 +1181,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
     for key in demands:
         if key != owner:
             zones[key].update(intent="limited", reason="unconfirmed_influencing_equipment" if key in uncertain else
+                              "report_overdue" if key in stale else
                               blocked.get(key, "conflicting_priority" if feasible[key] else "no_safe_equipment"))
     for room in sorted(connected):
         unit = units[room]
@@ -1213,7 +1220,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
         handoff_wait = (handoff is not None and handoff["phase"] != "serve"
                         or need in ACTIVE and exit_wait(room,need,now,live,readings,state,policy))
         # Stale readings may still justify less output, never more.
-        overdue = owner == serve and room in feasible.get(serve, ()) and (local_zone["report_overdue"] or zone["report_overdue"])
+        overdue = local_zone["report_overdue"] or zone["report_overdue"]
         can_strengthen = (owner == serve and room in feasible.get(serve, ()) and not opposite and own_wait and up_wait
                           and not overdue and not handoff_wait and (elected is None or room == elected))
         if last_up is not None and not up_wait and owner == serve:
