@@ -820,6 +820,20 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
                 self.assertEqual([(a["room"],a["purpose"],a["value"],a["control"]["zone"]) for a in started["commands"]],
                                  [("living","energy_start","cool",zone)])
 
+    def test_withdrawn_help_returns_to_the_setting_before_it_not_to_rest(self):
+        self.scene(bed=("off",24,24.0,8),lounge=("cool",24,25.0,740),study=("off",24,25.4,8))
+        self.h.update_state(manual_holds={"study":"fixture"},
+                            closed_loop={"setpoint_offset":learned_offset(self.topology,"living","cool",{1.5:10},{2.5:10})})
+        assisted=self.qualify(bed=24.0,lounge=25.0,study=25.4)
+        self.assertEqual([(a["room"],a["purpose"],a["value"],a["control"]["zone"]) for a in assisted["commands"]],
+                         [("living","zone_strengthen",23,"office")])
+
+        withdrawn=self.run_cycle(600,bed=24.0,lounge=24.4,study=25.3)
+
+        # The lounge still needs cooling, so the unit goes back to 24℃ rather than its resting 26℃.
+        self.assertEqual((withdrawn["commands"][-1]["purpose"],withdrawn["commands"][-1]["value"]),("zone_reduce",24))
+        self.assertEqual(self.status("living"),"reduce_at_assistance_limit")
+
     def test_run_started_to_help_follows_the_home_zone_once_the_helped_zone_recovers(self):
         self.scene(bed=("off",24,24.0,8),lounge=("off",24,24.5,8),study=("off",24,25.4,8))
         learned={"living":{"cool":{"definition":self.topology["zone_versions"]["lounge"],"rate":0.1,"samples":3,"at":0}}}

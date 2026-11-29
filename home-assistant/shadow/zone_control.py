@@ -1120,7 +1120,12 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
             proposed = (bounds[1] if mode == "heat" and setting > bounds[1] else bounds[0]
                         if mode == "cool" and setting < bounds[0] else
                         automatic_setpoint(setting, -direction*policy["ordinary_step"], configurations[room]["soft_limits"][mode]))
-            resting = resting_setting(room, mode, local_zone, local)
+            # Help withdrawn while the home zone still needs this mode steps back to
+            # the setting before the help, not to where the unit would rest.
+            withdrawing = lost_help and home_needs and not (
+                direct or red_risk or assistance_limited or blocks_needed or redundant
+                or expected > policy["tracking_band"]+TEMP_EPSILON)
+            resting = None if withdrawing else resting_setting(room, mode, local_zone, local)
             if proposed is not None and resting is not None:
                 # A reduction goes at least to where the unit's own thermostat rests with its zone at target.
                 resting = max(bounds[0], min(bounds[1], round(resting)))
