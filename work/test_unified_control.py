@@ -13,11 +13,19 @@ from live_evidence import attach
 from service import power_evidence
 from steady_learning import record_episode
 from topology import configure, extra_inputs
-from zone_control import observations, strengthened_last, trend
+from zone_control import observations, offset_estimate, strengthened_last, trend
 
 
 pilot=fixture.pilot
 EXAMPLE=Path(pilot.__file__).with_name("topology.example.json")
+
+
+def learned_offset(topology, room, mode, run, idle):
+    zone=topology["actuators"][room]["zone"]
+    entry={"definition":topology["zone_versions"][zone],"run":{f"{x:.1f}":w for x,w in run.items()},
+           "idle":{f"{x:.1f}":w for x,w in idle.items()},"at":fixture.NOW}
+    entry.update(offset_estimate(entry,mode))
+    return {room:{"modes":{mode:entry}}}
 
 
 class UnifiedCycleTests(unittest.TestCase):
@@ -229,6 +237,38 @@ class UnifiedCycleTests(unittest.TestCase):
                 else:
                     self.assertEqual((guarded["commands"][-1]["purpose"], guarded["commands"][-1]["value"]),
                                      ("reversal_initial", initial))
+
+    def test_auxiliary_initial_is_weaker_than_the_learned_resting_setting(self):
+        self.scene(bed=("off", 25, 23.4, 8), lounge=("off", 24, 24.6, 8), study=("off", 24, 24.6, 8))
+        bedroom = self.h.live["bedroom"]
+        signature = bedroom["signature"]
+        bedroom["signature"] = (*signature[:4], 23, *signature[5:])
+        self.h.update_state(manual_holds={"living": "fixture", "study": "fixture"}, closed_loop={
+            "home_response": self.learned_response("bedroom", "cool", 0.1),
+            "setpoint_offset": learned_offset(self.topology, "bedroom", "cool", {0.5: 10}, {1.5: 10})})
+
+        started = self.qualify()
+        self.assertEqual([(a["room"], a["value"], a["purpose"]) for a in started["commands"]],
+                         [("bedroom", "cool", "energy_start")])
+        initialized = self.run_cycle(60, bed=23.4)
+
+        # Resting at 23 + 1.0℃, then one step weaker.
+        self.assertEqual((initialized["commands"][-1]["purpose"], initialized["commands"][-1]["value"]),
+                         ("reversal_initial", 25))
+
+    def test_reduction_goes_to_the_learned_resting_setting(self):
+        self.scene(bed=("cool", 23, 24.6, 538))
+        self.h.update_state(closed_loop={"setpoint_offset": learned_offset(self.topology, "bedroom", "cool", {1.5: 10}, {2.5: 10})})
+        self.run_cycle()
+        self.h.update_state(commands=[{
+            "room": "bedroom", "kind": "temperature", "value": 23, "before": ["cool", 24, "auto"],
+            "sent_at": self.h.now+30, "proxy_at": self.h.now+30, "purpose": "zone_strengthen",
+            "status": "proxy_echo", "followup": {}, "control": {"zone": "sleep", "definition": "fixture"}}])
+
+        eased = self.run_cycle(630, bed=24.1)
+
+        # Without the learned offset this is one step, to 24.
+        self.assertEqual((eased["commands"][-1]["purpose"], eased["commands"][-1]["value"]), ("zone_reduce", 26))
 
     def test_auxiliary_strengthening_waits_for_own_temperature_report(self):
         self.scene(bed=("cool", 24, 24.4, 402), lounge=("off", 24, 24.6, 8), study=("off", 24, 24.6, 8))
@@ -797,6 +837,23 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
         self.assertEqual(self.trace()["owner"],"lounge")
         last=home["commands"][-1]
         self.assertEqual((last["purpose"],last["value"],last["control"]["zone"]),("zone_strengthen",24,"lounge"))
+
+    def test_home_start_uses_the_learned_resting_setting(self):
+        # The living unit idled above setting minus lounge reading of 2.2℃ and still ran at 1.2℃.
+        for run, initial in ((None, 24), ({1.2: 10}, 26)):
+            with self.subTest(initial=initial):
+                self.reset()
+                self.scene(bed=("off",24,24.0,8),lounge=("off",24,24.8,8),study=("off",24,24.0,8))
+                offsets=learned_offset(self.topology,"living","cool",run,{2.2:10}) if run else {}
+                self.h.update_state(closed_loop={"setpoint_offset":offsets})
+                started=self.qualify(bed=24.0,lounge=24.8,study=24.0)
+                self.assertEqual([(a["room"],a["purpose"],a["value"]) for a in started["commands"]],
+                                 [("living","energy_start","cool")])
+
+                initialized=self.run_cycle(60,bed=24.0,lounge=24.8,study=24.0)
+
+                self.assertEqual((initialized["commands"][-1]["purpose"],initialized["commands"][-1]["value"]),
+                                 ("reversal_initial",initial))
 
     def test_projected_overrun_within_minimum_run_eases_then_stops_when_it_passes(self):
         self.scene(bed=("off",24,24.0,8),lounge=("cool",24,24.5,740),study=("off",24,24.0,8))

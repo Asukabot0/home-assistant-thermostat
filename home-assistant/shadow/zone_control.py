@@ -1,4 +1,5 @@
 """Estimate independent zones, track their targets and allocate safe equipment actions."""
+from math import ceil, floor
 from statistics import median
 
 from fusion import fuse
@@ -14,6 +15,12 @@ DIRECTION = {"heat": 1, "cool": -1}
 HOME_RESPONSE_MIN_SAMPLES = 3
 HOME_RESPONSE_ALPHA = 0.2
 REVERSAL_DEFAULTS = {"reversal_memory_seconds": 10800, "reversal_backoff_max_seconds": 3600}
+OFFSET_SETTLE_SECONDS = 300
+OFFSET_IDLE_FRACTION = 0.7
+OFFSET_HALF_LIFE_SECONDS = 3*86400
+OFFSET_MIN_EVIDENCE = 5
+OFFSET_BOUND_EVIDENCE = 2
+OFFSET_MAX_CONTRADICTION = 0.05
 
 
 def trend(points, after, now, policy, *, anchored=False):
@@ -352,23 +359,144 @@ def observations(topology, live, inputs, state, actions, paused, now, policy=POL
     return out, environment
 
 
+def offset_estimate(entry, mode):
+    """Estimate the offset from binned running and idle reports, and how far running evidence alone bounds it.
+
+    In cooling a unit runs while setting minus zone reading is below its offset,
+    in heating while it is above. When the bins disagree beyond
+    OFFSET_MAX_CONTRADICTION nothing is used. With enough reports on both sides
+    the cut between the closest disagreeing bins is the offset and those bins
+    bound it. With running reports alone, the bin beyond which at least
+    OFFSET_BOUND_EVIDENCE of them were still seen running bounds it from one side.
+    """
+    run = {float(key): weight for key, weight in entry["run"].items()}
+    idle = {float(key): weight for key, weight in entry["idle"].items()}
+    result = {"offset": None, "low": None, "high": None, "bound": None,
+              "evidence": [round(sum(run.values()), 2), round(sum(idle.values()), 2)], "contradiction": None}
+    if result["evidence"][0] < OFFSET_MIN_EVIDENCE:
+        return result
+    values = sorted(run.keys() | idle.keys())
+    cuts = [values[0]-0.05, *((a+b)/2 for a, b in zip(values, values[1:])), values[-1]+0.05]
+
+    def errors(cut):
+        if mode == "cool":
+            return sum(w for x, w in run.items() if x >= cut)+sum(w for x, w in idle.items() if x < cut)
+        return sum(w for x, w in run.items() if x <= cut)+sum(w for x, w in idle.items() if x > cut)
+
+    scored = [(errors(cut), cut) for cut in cuts]
+    least = min(error for error, _ in scored)
+    result["contradiction"] = round(least/sum(result["evidence"]), 3)
+    if result["contradiction"] > OFFSET_MAX_CONTRADICTION:
+        return result
+    seen = 0
+    for x in sorted(run, reverse=mode == "cool"):
+        seen += run[x]
+        if seen >= OFFSET_BOUND_EVIDENCE:
+            result["bound"] = x
+            break
+    best = [cut for error, cut in scored if error <= least+1e-9]
+    cut = best[len(best)//2]
+    if result["evidence"][1] >= OFFSET_MIN_EVIDENCE and values[0] < cut < values[-1]:
+        result.update(offset=round(cut, 2), low=max(x for x in values if x < cut), high=min(x for x in values if x > cut))
+    return result
+
+
+def learn_setpoint_offset(local, topology, zones, live, readings, now):
+    """Learn the offset between each unit's own thermostat and its zone reading.
+
+    A unit holding a setting runs while its own sensor is past the setting and
+    idles once satisfied. Settled power reports above the running threshold, or
+    clearly below it while still drawing more than the verified off level, bound
+    that offset from either side. Reports are binned by setting minus zone
+    reading, one per power report, and fade with a three-day half-life; entries
+    of units no longer configured or of another zone definition are dropped.
+    """
+    memory = local.setdefault("setpoint_offset", {})
+    for room in list(memory):
+        unit = topology["actuators"].get(room)
+        if unit is None:
+            del memory[room]
+            continue
+        definition = topology["zone_versions"][unit["zone"]]
+        modes = memory[room].setdefault("modes", {})
+        for mode in [m for m, entry in modes.items() if entry.get("definition") != definition]:
+            del modes[mode]
+    for room, unit in topology["actuators"].items():
+        if room not in live:
+            continue
+        adapter, shadow, zone = live[room]["adapter"], readings.get(room) or {}, zones.get(unit["zone"])
+        mode, setting = adapter.get("mode"), numeric(adapter.get("setpoint"))
+        track = memory.setdefault(room, {"modes": {}})
+        if track.get("setting") is None or track["setting"][:2] != [mode, setting]:
+            track["setting"] = [mode, setting, now]
+        report = adapter.get("power_report_at")
+        if (mode not in ACTIVE or setting is None or zone is None or zone["quality"] != "fresh"
+                or now-max(track["setting"][2], adapter["last_mode_change"]) < OFFSET_SETTLE_SECONDS
+                or report is None or report == track.get("power_at") or not current_power_evidence(now, live[room], shadow)):
+            continue
+        track["power_at"] = report
+        watts, off = numeric(adapter["power"]), shadow.get("reversal_low_cutoff")
+        high = ((shadow.get("power_evidence") or {}).get("bands", {}).get("high") or {}).get("threshold")
+        if watts is None or off is None or high is None:
+            continue
+        side = "run" if watts > high else "idle" if off < watts <= OFFSET_IDLE_FRACTION*high else None
+        if side is None:
+            continue
+        entry = track["modes"].setdefault(mode, {"definition": topology["zone_versions"][unit["zone"]],
+                                                 "run": {}, "idle": {}, "at": now})
+        fade = 0.5**((now-entry["at"])/OFFSET_HALF_LIFE_SECONDS)
+        for kind in ("run", "idle"):
+            entry[kind] = {key: round(weight*fade, 4) for key, weight in entry[kind].items() if weight*fade >= 0.01}
+        key = f"{setting-zone['measured']:.1f}"
+        entry[side][key] = round(entry[side].get(key, 0)+1, 4)
+        entry["at"] = now
+        entry.update(offset_estimate(entry, mode))
+    return memory
+
+
+def public_setpoint_offsets(memory):
+    return [{"unit": room, "mode": mode, "offset": entry.get("offset"), "low": entry.get("low"), "high": entry.get("high"),
+             "bound": entry.get("bound"), "samples": entry.get("evidence"), "error": entry.get("contradiction")}
+            for room, track in sorted(memory.items()) for mode, entry in sorted(track.get("modes", {}).items())]
+
+
+def resting_setting(room, mode, zone, local):
+    """The setting at which the unit's own thermostat rests with its zone at target, or None until learned.
+
+    With agreeing running and idle evidence this is the target plus the learned
+    offset. With running evidence alone it is the first whole setting beyond
+    the one at which the unit was still seen running, so it is at least that weak.
+    """
+    entry = ((local.get("setpoint_offset") or {}).get(room) or {}).get("modes", {}).get(mode)
+    if not entry or zone["target"] is None:
+        return None
+    if entry.get("offset") is not None:
+        return zone["target"]+entry["offset"]
+    if entry.get("bound") is not None:
+        edge = zone["target"]+entry["bound"]
+        return floor(edge)+1 if mode == "cool" else ceil(edge)-1
+    return None
+
+
 def learned_initial(room, mode, zone, state, limits, policy=POLICY):
     bounds = setpoint_bounds(limits)
     if bounds is None or zone["target"] is None:
         return None
     learned = state.get("maintenance", {}).get(room, {}).get(mode)
-    chosen = round(zone["target"])
+    resting = resting_setting(room, mode, zone, state)
+    chosen = round(zone["target"] if resting is None else resting)
     if learned and learned["source_version"] == zone["source_version"] and learned["target"] == zone["target"]:
         chosen = max(chosen-policy["ordinary_step"], min(chosen+policy["ordinary_step"], learned["setpoint"]))
     return max(bounds[0], min(bounds[1], chosen))
 
 
-def assistance_initial(mode, home_zone, limits, policy=POLICY):
-    """Start cross-zone help weaker than the home target so the home zone is not driven past it."""
+def assistance_initial(mode, home_zone, limits, policy=POLICY, resting=None):
+    """Start cross-zone help weaker than the home zone's resting setting so it is not driven past its target."""
     bounds = setpoint_bounds(limits)
     if bounds is None or home_zone["target"] is None:
         return None
-    chosen = round(round(home_zone["target"]) - DIRECTION[mode]*policy.get("assistance_initial_offset", 1))
+    base = home_zone["target"] if resting is None else resting
+    chosen = round(round(base) - DIRECTION[mode]*policy.get("assistance_initial_offset", 1))
     return max(bounds[0], min(bounds[1], chosen))
 
 
@@ -782,6 +910,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                  for zone in units[a["room"]]["influences"]}
     control_ready = ready if control_ready is None else control_ready
     response = learn_home_response(local, topology, zones, modes, output, readings, live)
+    offsets = learn_setpoint_offset(local, topology, zones, live, readings, now)
     feasible = {key: [r for r in sorted(connected) if control_ready.get(r) and key in units[r]["influences"] and key not in uncertain
                        and zones[units[r]["zone"]]["quality"] == "fresh" and not zones[units[r]["zone"]]["paused"]
                        and (units[r]["zone"] == key or allows_assistance(
@@ -817,7 +946,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                  risks={}, equipment={}, observations_after={}, action_scopes=scopes, energy_scores=energy_scores,
                  recent_effects=list(local.get("effects", {}).values())[-8:], uncertain_zones=sorted(uncertain),
                  handoff=handoff, conflict=contest, yielding_blocks=blocked, elected=elected, zone_model=model_summary,
-                 home_response=public_home_response(response))
+                 home_response=public_home_response(response), setpoint_offsets=public_setpoint_offsets(offsets))
     for key in demands:
         if key != owner:
             zones[key].update(intent="limited", reason="unconfirmed_influencing_equipment" if key in uncertain else
@@ -980,6 +1109,12 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
             proposed = (bounds[1] if mode == "heat" and setting > bounds[1] else bounds[0]
                         if mode == "cool" and setting < bounds[0] else
                         automatic_setpoint(setting, -direction*policy["ordinary_step"], configurations[room]["soft_limits"][mode]))
+            resting = resting_setting(room, mode, local_zone, local)
+            if proposed is not None and resting is not None:
+                # A reduction goes at least to where the unit's own thermostat rests with its zone at target.
+                resting = max(bounds[0], min(bounds[1], round(resting)))
+                if increases_output(mode, resting, proposed):
+                    proposed = resting
             stop = (blocks_needed or red_risk or redundant or current_excess > policy["ideal_band"]
                     or assistance_orphaned and help_started)
             if blocks_needed and quiet:

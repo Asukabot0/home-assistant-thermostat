@@ -1,0 +1,85 @@
+"""Check what the zone controller learns online about each unit and sensor."""
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "home-assistant/shadow"))
+import zone_control
+
+
+def bins(values):
+    return {f"{x:.1f}": weight for x, weight in values.items()}
+
+
+def rounded(side):
+    return {key: round(weight, 2) for key, weight in side.items()}
+
+
+class SetpointOffsetTests(unittest.TestCase):
+    topology = {"actuators": {"living": {"zone": "lounge"}}, "zone_versions": {"lounge": "v1"}}
+
+    def observe(self, local, now, *, watts, setting=26, measured=24.0, mode="cool", report=None, version="v1"):
+        live = {"living": {"adapter": {"mode": mode, "setpoint": setting, "power": watts, "from_power_s": 10,
+                                       "power_report_at": now-10 if report is None else report, "last_mode_change": 0},
+                           "power_context": ["meter", 1]}}
+        readings = {"living": {"reversal_low_cutoff": 8, "power_evidence": {
+            "context": ["meter", 1], "last_report": now-10, "bands": {"high": {"threshold": 176}}}}}
+        zones = {"lounge": {"measured": measured, "target": 24, "quality": "fresh"}}
+        topology = dict(self.topology, zone_versions={"lounge": version})
+        return zone_control.learn_setpoint_offset(local, topology, zones, live, readings, now)["living"]["modes"]
+
+    def test_settled_running_and_fan_idle_reports_are_binned_once_per_power_report(self):
+        local = {}
+        self.assertEqual(self.observe(local, 1000, watts=500), {})
+        self.assertEqual(self.observe(local, 1300, watts=500, report=1290)["cool"]["run"], {"2.0": 1})
+        self.assertEqual(self.observe(local, 1310, watts=500, report=1290)["cool"]["run"], {"2.0": 1})
+        for watts, report in ((5, 1350), (150, 1410)):
+            with self.subTest(watts=watts):
+                entry = self.observe(local, report+10, watts=watts, report=report)["cool"]
+                self.assertEqual((entry["run"], entry["idle"]), ({"2.0": 1}, {}))
+        self.assertEqual(self.observe(local, 1480, watts=90, measured=23.5, report=1470)["cool"]["idle"], {"2.5": 1})
+        self.assertEqual(rounded(self.observe(local, 1540, watts=500, setting=25, report=1530)["cool"]["run"]), {"2.0": 1})
+        self.assertEqual(rounded(self.observe(local, 1850, watts=500, setting=25, report=1840)["cool"]["run"]),
+                         {"2.0": 1, "1.0": 1})
+
+    def test_estimate_needs_agreement_and_bounds_from_running_reports_alone(self):
+        estimate = zone_control.offset_estimate
+        # Bedroom cooling, 11-27 to 11-29 (+08): still running 1.5℃ above the zone, idle from 2.5℃.
+        bedroom = estimate({"run": bins({-0.5: 10, 1.0: 20, 1.5: 5}), "idle": bins({2.5: 7, 3.1: 15})}, "cool")
+        self.assertEqual((bedroom["offset"], bedroom["low"], bedroom["high"], bedroom["bound"], bedroom["contradiction"]),
+                         (2.0, 1.5, 2.5, 1.5, 0.0))
+        # Living cooling: hardly ever idle, so only a bound; one report at 1.3℃ is not enough for it.
+        living = estimate({"run": bins({-1.3: 30, 0.3: 3, 1.3: 1}), "idle": bins({2.0: 2.8})}, "cool")
+        self.assertEqual((living["offset"], living["bound"]), (None, 0.3))
+        # Bedroom heating disagreed with itself.
+        mixed = estimate({"run": bins({-1.1: 10, 0.4: 10, 1.5: 10}), "idle": bins({-1.0: 5, 0.5: 5, 1.8: 5})}, "heat")
+        self.assertEqual((mixed["offset"], mixed["bound"], mixed["contradiction"]), (None, None, 0.333))
+        heating = estimate({"run": bins({1.0: 10, 2.0: 10}), "idle": bins({-0.5: 6, 0.0: 6})}, "heat")
+        self.assertEqual((heating["offset"], heating["low"], heating["high"], heating["bound"]), (0.5, 0.0, 1.0, 1.0))
+        scarce = estimate({"run": bins({1.0: 4}), "idle": bins({2.5: 10})}, "cool")
+        self.assertEqual((scarce["offset"], scarce["bound"], scarce["evidence"]), (None, None, [4, 10]))
+
+    def test_entries_fade_and_are_dropped_for_another_zone_definition(self):
+        local = {"setpoint_offset": {"living": {"modes": {"cool": {"definition": "v1", "run": {"1.0": 8}, "idle": {}, "at": 0}}},
+                                     "removed": {"modes": {}}}}
+        self.assertEqual(self.observe(local, 3*86400-300, watts=500, setting=25)["cool"]["run"], {"1.0": 8})
+        self.assertNotIn("removed", local["setpoint_offset"])
+        self.assertEqual(self.observe(local, 3*86400, watts=500, setting=25)["cool"]["run"], {"1.0": 5})
+        fresh = self.observe(local, 3*86400+20, watts=500, setting=25, version="v2")["cool"]
+        self.assertEqual((fresh["definition"], fresh["run"]), ("v2", {"1.0": 1}))
+
+    def test_resting_setting_from_the_offset_or_beyond_the_running_bound(self):
+        def resting(entry, mode="cool", target=24):
+            local = {"setpoint_offset": {"living": {"modes": {mode: entry}}}}
+            return zone_control.resting_setting("living", mode, {"target": target}, local)
+        self.assertAlmostEqual(resting({"offset": 1.65, "bound": 0.3}), 25.65)
+        self.assertEqual(resting({"offset": None, "bound": 0.3}), 25)
+        self.assertEqual(resting({"offset": None, "bound": 0.0}), 25)
+        self.assertEqual(resting({"offset": None, "bound": 1.0}, "heat", 22), 22)
+        self.assertIsNone(resting({"offset": None, "bound": None}))
+        self.assertIsNone(resting({"offset": 1.0, "bound": 0.5}, target=None))
+        self.assertIsNone(zone_control.resting_setting("living", "cool", {"target": 24}, {}))
+
+
+if __name__ == "__main__":
+    unittest.main()
