@@ -780,6 +780,24 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
                 self.assertEqual([(a["room"],a["purpose"],a["value"],a["control"]["zone"]) for a in started["commands"]],
                                  [("living","energy_start","cool",zone)])
 
+    def test_run_started_to_help_follows_the_home_zone_once_the_helped_zone_recovers(self):
+        self.scene(bed=("off",24,24.0,8),lounge=("off",24,24.5,8),study=("off",24,25.4,8))
+        learned={"living":{"cool":{"definition":self.topology["zone_versions"]["lounge"],"rate":0.1,"samples":3,"at":0}}}
+        self.h.update_state(manual_holds={"study":"fixture"},closed_loop={"home_response":learned})
+        started=self.qualify(bed=24.0,lounge=24.5,study=25.4)
+        self.assertEqual([(a["room"],a["purpose"],a["control"]["zone"]) for a in started["commands"]],
+                         [("living","energy_start","office")])
+        self.h.live["living"]["adapter"]["power"]=600
+        initial=self.run_cycle(60,bed=24.0,lounge=24.6,study=25.4)
+        self.assertEqual((initial["commands"][-1]["purpose"],initial["commands"][-1]["value"]),("reversal_initial",25))
+
+        home=self.run_cycle(600,bed=24.0,lounge=25.0,study=24.0)
+
+        # The office no longer needs help while the lounge does: no withdrawal towards the weakest setting.
+        self.assertEqual(self.trace()["owner"],"lounge")
+        last=home["commands"][-1]
+        self.assertEqual((last["purpose"],last["value"],last["control"]["zone"]),("zone_strengthen",24,"lounge"))
+
     def test_projected_overrun_within_minimum_run_eases_then_stops_when_it_passes(self):
         self.scene(bed=("off",24,24.0,8),lounge=("cool",24,24.5,740),study=("off",24,24.0,8))
         self.h.live["living"]["adapter"]["last_mode_change"]=self.h.now-400

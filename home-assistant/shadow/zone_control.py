@@ -950,11 +950,13 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                      and any(output[p] and p != room and modes[p] == mode and units[p]["zone"] == home for p in output))
         helped, help_started = assistance_run(room, home, mode, setting, actions)
         home_needs = local_zone["qualified"] and local_zone["direction"] == mode
-        # Help is withdrawn as soon as this unit may no longer help, whoever owns
-        # the allocation; the run itself ends unless the home zone needs this mode.
-        lost_help = helped is not None and room not in feasible.get(helped, ())
+        # Help added to a home run is withdrawn as soon as this unit may no longer
+        # help, whoever owns the allocation. A run started to help ends then unless
+        # the home zone needs this mode, and while it does the home zone governs it.
+        lost = helped is not None and room not in feasible.get(helped, ())
+        lost_help = lost and not help_started
         assistance_limited = helped is not None and current_excess >= policy["tracking_band"] - TEMP_EPSILON
-        assistance_orphaned = helped is not None and (owner != helped or lost_help) and not home_needs
+        assistance_orphaned = helped is not None and (owner != helped or lost) and not home_needs
         reducing = (direct or red_risk or assistance_limited or assistance_orphaned or lost_help
                     or expected > policy["tracking_band"]+TEMP_EPSILON or blocks_needed or redundant)
         low = power.get("bands", {}).get("low", {})
