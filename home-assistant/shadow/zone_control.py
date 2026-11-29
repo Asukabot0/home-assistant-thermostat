@@ -865,17 +865,29 @@ def peer_risk(room, zone_key, mode, zones, topology, policy, learned=None):
     return limits
 
 
-def opposing_allowed(room, zone_key, peer, modes, zones, topology, output):
-    settings = topology.get("opposite_operation", {})
-    if not settings.get("enabled", False) or not output.get(peer):
-        return False
+def separated(zone_key, rooms, other_zone, other_rooms, topology):
+    """Whether two zones and the units serving them stay within `max_cross_influence` of each other."""
     units = topology["actuators"]
-    peer_zone = units[peer]["zone"]
-    ceiling = settings.get("max_cross_influence", 0.1)
-    return (peer_zone != zone_key and zones[peer_zone]["qualified"] and zones[peer_zone]["direction"] == modes[peer]
-            and topology["links"].get(tuple(sorted((peer_zone, zone_key))), 0) <= ceiling
-            and units[room]["influences"].get(peer_zone, 0) <= ceiling
-            and units[peer]["influences"].get(zone_key, 0) <= ceiling)
+    ceiling = topology.get("opposite_operation", {}).get("max_cross_influence", 0.1)
+    return (zone_key != other_zone and topology["links"].get(tuple(sorted((zone_key, other_zone))), 0) <= ceiling
+            and all(units[r]["influences"].get(other_zone, 0) <= ceiling for r in rooms)
+            and all(units[r]["influences"].get(zone_key, 0) <= ceiling for r in other_rooms))
+
+
+def opposing_allowed(room, zone_key, peer, modes, zones, topology, assisting=()):
+    """Whether `peer` may keep its opposite mode while `room` serves `zone_key`.
+
+    With opposite operation enabled, a peer serving its own zone may run or idle
+    in the opposite mode when the two zones and units are separated, as long as
+    its zone does not ask for the opposite of its mode. A peer helping another
+    zone always yields.
+    """
+    if not topology.get("opposite_operation", {}).get("enabled", False) or peer in assisting:
+        return False
+    peer_zone = topology["actuators"][peer]["zone"]
+    zone = zones[peer_zone]
+    return (zone["quality"] == "fresh" and not zone["paused"] and zone["direction"] in {None, modes[peer]}
+            and separated(zone_key, [room], peer_zone, [peer], topology))
 
 
 def response_ready(now, zone, action, wait, lag=0):
@@ -1009,7 +1021,8 @@ def yielding_safe(zone, direction, policy):
     return deficit+risk < policy["comfort_band"]-TEMP_EPSILON
 
 
-def conflict_options(demands, modes, live, readings, feasible, zones, output, control_ready, topology, configurations, parked, now, policy):
+def conflict_options(demands, modes, live, readings, feasible, zones, control_ready, topology, configurations, parked, now, policy,
+                     assisting=()):
     options, blocked = {}, {}
     units = topology["actuators"]
     for zone in demands:
@@ -1023,7 +1036,7 @@ def conflict_options(demands, modes, live, readings, feasible, zones, output, co
                     mode == "off" and room in parked):
                 continue
             blockers = [r for r, m in modes.items() if r != room and m not in {direction, "off", "fan_only"}
-                        and not opposing_allowed(room, zone, r, modes, zones, topology, output)]
+                        and not opposing_allowed(room, zone, r, modes, zones, topology, assisting)]
             if any(modes[r] not in ACTIVE or not control_ready.get(r) or r not in readings or
                    readings[r].get("reversal_low_cutoff") is None or
                    not current_power_evidence(now,live[r],readings[r]) or
@@ -1126,6 +1139,9 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
     modes = {room: live[room]["adapter"]["mode"] for room in connected}
     output = {room: mode in ACTIVE and room in readings and credible_output(now, live[room], readings[room])
               for room, mode in modes.items()}
+    assisting = {room for room, mode in modes.items()
+                 if mode in ACTIVE and numeric(live[room]["adapter"]["setpoint"]) is not None and assistance_run(
+                     room, units[room]["zone"], mode, numeric(live[room]["adapter"]["setpoint"]), actions)[0] is not None}
     duration = policy["peer_fairness_wait_seconds"]
     candidates, reasons, scopes = [], {}, {}
     demands = sorted((key for key, z in zones.items() if z["qualified"]), key=lambda key: (
@@ -1166,12 +1182,20 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
     contest = len({zones[key]["direction"] for key in electable}) > 1
     blocked = {}
     contender = local.get("owner")
+    co_owners = {}
     if contest:
-        options, blocked = conflict_options(electable,modes,live,readings,actionable,zones,output,control_ready,topology,
-                                            configurations,state["parked"],now,policy)
+        options, blocked = conflict_options(electable,modes,live,readings,actionable,zones,control_ready,topology,
+                                            configurations,state["parked"],now,policy,assisting)
         owner = contest_owner(electable,options,local,actions,zones,now,policy)
         handoff = handoff_step(owner,options.get(owner),zones,modes,live,readings,actions,ready,topology,local,now,policy)
         elected = options[owner][0] if owner is not None else None
+        if owner is not None and topology.get("opposite_operation", {}).get("enabled", False):
+            # An opposite demand of a separated zone is served by its own unit at the same time.
+            for key in electable:
+                choice = options.get(key)
+                if (choice is not None and not choice[1] and zones[key]["direction"] != zones[owner]["direction"]
+                        and units[choice[0]]["zone"] == key and separated(owner, feasible[owner], key, [choice[0]], topology)):
+                    co_owners[key] = choice[0]
     else:
         owner = next((key for key in electable if feasible[key]),None)
         # Once an off is in the journal its low-power gate remains in force,
@@ -1188,9 +1212,10 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                  recent_effects=list(local.get("effects", {}).values())[-8:], uncertain_zones=sorted(uncertain),
                  handoff=handoff, conflict=contest, yielding_blocks=blocked, elected=elected, zone_model=model_summary,
                  home_response=public_home_response(response), setpoint_offsets=public_setpoint_offsets(offsets),
-                 coast=public_coast(coasts), report_intervals=public_report_intervals(intervals))
+                 coast=public_coast(coasts), report_intervals=public_report_intervals(intervals),
+                 co_owners=sorted(co_owners), assisting=sorted(assisting))
     for key in demands:
-        if key != owner:
+        if key != owner and key not in co_owners:
             zones[key].update(intent="limited", reason="unconfirmed_influencing_equipment" if key in uncertain else
                               "report_overdue" if key in stale else
                               blocked.get(key, "conflicting_priority" if feasible[key] else "no_safe_equipment"))
@@ -1199,6 +1224,8 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
         home = unit["zone"]
         serve = (owner if owner in unit["influences"] and not zone_model.negligible(gated, room, need, owner)
                  else home)
+        room_need = zones[serve]["direction"] if serve in co_owners else need
+        served = owner == serve or co_owners.get(serve) == room
         local_zone, zone = zones[home], zones[serve]
         mode, setting = modes[room], numeric(live[room]["adapter"]["setpoint"])
         if not ready.get(room) or local_zone["paused"] or local_zone["quality"] != "fresh" or local_zone["target"] is None:
@@ -1206,7 +1233,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
             continue
         row = readings[room]
         scopes[room] = allocation_scope(room, serve, zones, environment, topology)
-        scopes[room]["mode"] = need if mode == "off" else mode
+        scopes[room]["mode"] = room_need if mode == "off" else mode
         power = row.get("power_evidence") or {}
         scopes[room]["power_context"] = power.get("context")
         trace["equipment"][room] = {"power_context": power.get("context"), "power_at": power.get("last_report"),
@@ -1217,24 +1244,25 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                         and is_strengthening(a)), None)
         trace["observations_after"][room] = {"zone_report": zone["at"], "last_increase": last_up["proxy_at"] if last_up else None,
                                               "own_command": own["proxy_at"] if own else None}
-        risks = (peer_risk(room, serve, need if need in ACTIVE else mode, zones, topology, policy, gated)
-                 if mode in ACTIVE or need in ACTIVE else [])
+        risks = (peer_risk(room, serve, room_need if room_need in ACTIVE else mode, zones, topology, policy, gated)
+                 if mode in ACTIVE or room_need in ACTIVE else [])
         trace["risks"][room] = risks
         active_risk = peer_risk(room, home, mode, zones, topology, policy, gated) if mode in ACTIVE else []
         own_critical_need = (mode in ACTIVE and local_zone.get("error") is not None and
                              DIRECTION[mode]*local_zone["error"] >= policy["comfort_band"]-TEMP_EPSILON)
         red_risk = any(r["reason"] == "peer_comfort_risk" for r in active_risk) and not own_critical_need
-        opposite = {peer for peer, m in modes.items() if peer != room and m not in {"off", "fan_only", need}
-                    and not opposing_allowed(room, serve, peer, modes, zones, topology, output)}
+        opposite = {peer for peer, m in modes.items() if peer != room and m not in {"off", "fan_only", room_need}
+                    and not opposing_allowed(room, serve, peer, modes, zones, topology, assisting)}
         own_wait = response_ready(now, local_zone, own, policy["feedback_wait_seconds"], feedback_lag(intervals, home))
         up_wait = response_ready(now, zone, last_up, policy["feedback_wait_seconds"], feedback_lag(intervals, serve))
         handoff_wait = (handoff is not None and handoff["phase"] != "serve"
-                        or need in ACTIVE and exit_wait(room,need,now,live,readings,state,policy))
+                        or room_need in ACTIVE and exit_wait(room,room_need,now,live,readings,state,policy))
         # Stale readings may still justify less output, never more.
         overdue = local_zone["report_overdue"] or zone["report_overdue"]
-        can_strengthen = (owner == serve and room in feasible.get(serve, ()) and not opposite and own_wait and up_wait
-                          and not overdue and not handoff_wait and (elected is None or room == elected))
-        if last_up is not None and not up_wait and owner == serve:
+        can_strengthen = (served and room in feasible.get(serve, ()) and not opposite and own_wait and up_wait
+                          and not overdue and not handoff_wait
+                          and (elected is None or room == elected or co_owners.get(serve) == room))
+        if last_up is not None and not up_wait and served:
             zone["intent"] = "observe"
         priority = unit.get("priority", 0)
         rank = (int(home != serve), round(energy_scores.get(room, float("inf")), 4),
@@ -1261,8 +1289,8 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                     reasons[room]="verify_previous_yielding_action"
             continue
         if mode == "off":
-            live_same = [r for r in feasible.get(serve, ()) if modes[r] == need and r != room]
-            idle = {peer for peer in live_same if unpowered(now, peer, need, zone, live, readings, actions, policy)}
+            live_same = [r for r in feasible.get(serve, ()) if modes[r] == room_need and r != room]
+            idle = {peer for peer in live_same if unpowered(now, peer, room_need, zone, live, readings, actions, policy)}
             if live_same:
                 # A local primary that is responding gets a full measured window.
                 # A saturated, inactive, or ineffective unit need not hold allocation forever.
@@ -1270,7 +1298,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                     setting = numeric(live[peer]["adapter"]["setpoint"])
                     if setting is None:
                         return False
-                    space = automatic_setpoint(setting, DIRECTION[need], configurations[peer]["soft_limits"][need])
+                    space = automatic_setpoint(setting, DIRECTION[room_need], configurations[peer]["soft_limits"][room_need])
                     last_effect = next((v for v in reversed(list(local.get("effects", {}).values()))
                                         if v["unit"] == peer and v["zone"] == serve and v["target"] == zone["target"]), None)
                     return (space is not None and (last_effect is None or last_effect["useful"])
@@ -1278,8 +1306,8 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 if any(capable(peer) for peer in live_same):
                     reasons[room] = "maintain_existing_zone_assignment"
                     continue
-            if can_strengthen and room in state["parked"] and need in live[room]["adapter"]["modes"]:
-                candidates.append((3, rank, room, "mode", need, "energy_start"))
+            if can_strengthen and room in state["parked"] and room_need in live[room]["adapter"]["modes"]:
+                candidates.append((3, rank, room, "mode", room_need, "energy_start"))
                 reasons[room] = "start_beside_unpowered_unit" if idle else "start_for_confirmed_zone_error"
             else:
                 reasons[room] = ("wait_overdue_report" if overdue else
@@ -1325,7 +1353,10 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
         direct = (output[room] and high_band.get("seconds", 0) >= configurations[room].get("overshoot_high_power_seconds", 180)
                   and current_excess >= policy["ideal_band"]-TEMP_EPSILON
                   and (local_prediction is None or direction*local_prediction["delta"] > -policy["minimum_progress_c"]))
-        blocks_needed = owner is not None and need != mode and not any(
+        # A separated unit serving its own zone may keep an opposite mode beside the owner's units.
+        tolerated = bool(feasible.get(owner)) and all(
+            opposing_allowed(r, owner, room, modes, zones, topology, assisting) for r in feasible[owner] if r != room)
+        blocks_needed = owner is not None and room_need != mode and not tolerated and not any(
             z["qualified"] and z["direction"] == mode and name in unit["influences"] for name,z in zones.items())
         redundant = (owner is None and priority > 0 and local_zone["intent"] == "maintain" and local_prediction
                      and abs(local_prediction["delta"])+local_prediction["uncertainty"] <= policy["minimum_progress_c"]
@@ -1386,7 +1417,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
             else:
                 reasons[room] = "wait_verified_output_or_off_proof"
             continue
-        if mode == need and can_strengthen:
+        if mode == room_need and can_strengthen:
             magnitude = policy["ordinary_step"]
             pred = zone["trend"]
             if (not risks and home == serve and abs(zone["error"]) >= policy["large_deviation"] and pred

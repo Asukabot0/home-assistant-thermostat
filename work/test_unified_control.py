@@ -1112,6 +1112,70 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
         self.assertEqual(trace["handoff"]["blocker"],"bedroom")
         self.assertEqual((state["commands"][-1]["room"],state["commands"][-1]["purpose"]),("bedroom","handoff_reduce"))
 
+    def enable_opposite_operation(self):
+        definition=json.loads(THREE_ZONE_EXAMPLE.read_bytes())
+        definition["opposite_operation"]["enabled"]=True
+        self.topology=configure(definition,self.rooms)
+        self.enterContext(patch.object(pilot,"TOPOLOGY",self.topology))
+
+    def commands(self, state):
+        return [(a["room"],a["purpose"],a["value"]) for a in state["commands"]]
+
+    def test_enabled_opposite_operation_serves_bedroom_and_study_together(self):
+        # The scene above with opposite operation enabled: the study starts and the bedroom keeps heating.
+        self.enable_opposite_operation()
+        self.scene(bed=("heat",22,23.6,300),lounge=("off",24,24.0,8),study=("off",24,25.2,8))
+        self.qualify()
+        trace=self.trace()
+        self.assertTrue(trace["conflict"])
+        self.assertIsNone(trace["handoff"])
+        self.assertEqual({trace["owner"],*trace["co_owners"]},{"sleep","office"})
+        for _ in range(4):
+            state=self.run_cycle(20)
+        commands=self.commands(state)
+        self.assertIn(("study","energy_start","cool"),commands)
+        self.assertIn(("bedroom","zone_strengthen",23),commands)
+        self.assertFalse(any(purpose.startswith("handoff") for _,purpose,_ in commands))
+        self.assertEqual([a["control"]["zone"] for a in state["commands"] if a["purpose"]=="energy_start"],["office"])
+
+    def test_study_cooling_its_own_zone_keeps_running_while_the_bedroom_starts_heating(self):
+        # 2026-11-29 16:52, 18:16, 19:32 and 20:52 (+08): the study was stopped each time the bedroom needed heat.
+        for enabled in (False,True):
+            with self.subTest(enabled=enabled):
+                self.reset()
+                if enabled:
+                    self.enable_opposite_operation()
+                self.scene(bed=("off",24,23.1,8),lounge=("off",24,24.0,8),study=("cool",24,24.1,500))
+                state=self.qualify(bed=23.1,lounge=24.0,study=24.1)
+                if enabled:
+                    self.assertEqual(self.commands(state),[("bedroom","energy_start","heat")])
+                    self.assertEqual(self.status("study"),"hold_effective_setting")
+                else:
+                    self.assertEqual(self.commands(state),[("study","zone_reduce",25)])
+                    self.assertEqual(self.status("bedroom"),"wait_opposite_or_observation")
+
+    def test_enabled_opposite_operation_still_excludes_the_lounge_unit(self):
+        self.enable_opposite_operation()
+        self.scene(bed=("off",24,23.1,8),lounge=("cool",24,24.1,500),study=("off",24,24.0,8))
+        state=self.qualify(bed=23.1,lounge=24.1,study=24.0)
+        # The living unit reaches the bedroom (0.35), so it still stops before the bedroom heats.
+        self.assertEqual(self.commands(state),[("living","zone_reduce",25),("living","energy_off","off"),
+                                               ("bedroom","energy_start","heat")])
+
+    def test_an_opposing_peer_serves_its_own_zone_and_does_not_ask_for_the_opposite(self):
+        from zone_control import opposing_allowed
+        disabled=self.topology
+        self.enable_opposite_operation()
+        zone=lambda direction=None: {"quality":"fresh","paused":False,"direction":direction}
+        zones={"sleep":zone("heat"),"lounge":zone(),"office":zone()}
+        modes={"bedroom":"heat","living":"off","study":"cool"}
+        self.assertTrue(opposing_allowed("bedroom","sleep","study",modes,zones,self.topology))
+        self.assertTrue(opposing_allowed("bedroom","sleep","study",modes,dict(zones,office=zone("cool")),self.topology))
+        self.assertFalse(opposing_allowed("bedroom","sleep","study",modes,zones,self.topology,{"study"}))
+        self.assertFalse(opposing_allowed("bedroom","sleep","study",modes,dict(zones,office=zone("heat")),self.topology))
+        self.assertFalse(opposing_allowed("bedroom","sleep","living",dict(modes,living="cool"),zones,self.topology))
+        self.assertFalse(opposing_allowed("bedroom","sleep","study",modes,zones,disabled))
+
     def test_independent_lock_groups_prevent_living_hold_from_locking_study(self):
         self.scene(bed=("off",24,24.0,8),lounge=("off",24,24.0,8),study=("off",24,25.2,8))
         self.h.update_state(holds={"living":"fixture_hold"})
