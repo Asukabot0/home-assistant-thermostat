@@ -51,9 +51,14 @@ class SetpointOffsetTests(unittest.TestCase):
         bedroom = estimate({"run": bins({-0.5: 10, 1.0: 20, 1.5: 5}), "idle": bins({2.5: 7, 3.1: 15})}, "cool")
         self.assertEqual((bedroom["offset"], bedroom["low"], bedroom["high"], bedroom["bound"], bedroom["contradiction"]),
                          (2.0, 1.5, 2.5, 1.5, 0.0))
-        # Living cooling: hardly ever idle, so only a bound; one report at 1.3℃ is not enough for it.
+        # Living cooling: hardly ever idle, so only a bound; four reports at 0.3℃ and above are not enough for it.
         living = estimate({"run": bins({-1.3: 30, 0.3: 3, 1.3: 1}), "idle": bins({2.0: 2.8})}, "cool")
+        self.assertEqual((living["offset"], living["bound"]), (None, -1.3))
+        living = estimate({"run": bins({-1.3: 30, 0.3: 4, 1.3: 1}), "idle": bins({2.0: 2.8})}, "cool")
         self.assertEqual((living["offset"], living["bound"]), (None, 0.3))
+        # Study cooling on 11-29 20:48-20:52 (+08): a ramp-down after easing to 25℃ ran at 1.1℃ for a few reports.
+        study = estimate({"run": bins({-0.9: 20, 0.1: 6, 1.1: 4}), "idle": {}}, "cool")
+        self.assertEqual((study["offset"], study["bound"]), (None, 0.1))
         # Bedroom heating disagreed with itself.
         mixed = estimate({"run": bins({-1.1: 10, 0.4: 10, 1.5: 10}), "idle": bins({-1.0: 5, 0.5: 5, 1.8: 5})}, "heat")
         self.assertEqual((mixed["offset"], mixed["bound"], mixed["contradiction"]), (None, None, 0.667))
@@ -166,7 +171,7 @@ class CoastTests(unittest.TestCase):
         self.assertEqual(local["coast"]["bedroom"]["modes"]["cool"]["coast"], 0.1)
 
         cases = {"living ran meanwhile": dict(others={"living": 600}),
-                 "eased before the stop": dict(stop_at=300),
+                 "switched off long after the run": dict(stop_at=900),
                  "stale reference": dict(reference=(-900, 24.5))}
         for name, case in cases.items():
             with self.subTest(name):
@@ -176,6 +181,40 @@ class CoastTests(unittest.TestCase):
                 self.assertEqual(local["coast"]["bedroom"]["off_at"], case.get("stop_at", 150))
         self.run_and_stop(local, 3000, [24.0, 23.9], unit="bedroom", zone="sleep", others={"living": 100})
         self.assertEqual(local["coast"]["bedroom"]["modes"]["cool"]["coast"], 0.3)
+
+    def test_a_stop_after_easing_counts_from_the_last_running_report(self):
+        # Eased at 120 s and switched off at 300 s: the zone is measured from the compressor stop.
+        local = {}
+        self.run_and_stop(local, 0, [24.0, 23.9], unit="bedroom", zone="sleep", stop_at=300)
+        learned = local["coast"]["bedroom"]["modes"]["cool"]
+        self.assertEqual((learned["coast"], learned["samples"], learned["at"]), (0.3, 1, 300))
+
+    def test_an_eased_unit_that_keeps_its_mode_counts_from_its_compressor_stop(self):
+        lounge = {"lounge": [[100, 24.2], [400, 24.0], [700, 23.9], [1000, 24.1]]}
+        easing = {"room": "living", "kind": "temperature", "value": 26, "before": ["cool", 24, "auto"],
+                  "proxy_at": 100, "purpose": "hold_easing"}
+        for command, counted in ((easing, True), (dict(easing, value=23, purpose="zone_strengthen"), False)):
+            with self.subTest(purpose=command["purpose"]):
+                local = {}
+                for now in (0, 60, 120):
+                    self.cycle(local, now, modes={"living": "cool"}, watts={"living": 600}, points=lounge, actions=[command])
+                for now in range(200, 1300, 100):
+                    self.cycle(local, now, modes={"living": "cool"}, watts={"living": 6}, points=lounge, actions=[command])
+                if counted:
+                    learned = local["coast"]["living"]["modes"]["cool"]
+                    self.assertEqual((learned["coast"], learned["samples"], learned["at"]), (0.3, 1, 110))
+                    self.assertEqual(local["coast"]["living"]["counted"], 110)
+                    # Switched off later, the same run is not counted again.
+                    stop = {"living": {"off_at": 1250, "mode": "cool"}}
+                    for now in (1300, 1400, 2400):
+                        self.cycle(local, now, parked=stop, points=lounge, actions=[command])
+                    self.assertEqual((local["coast"]["living"]["modes"]["cool"]["samples"], local["coast"]["living"]["off_at"]),
+                                     (1, 1250))
+                    self.assertNotIn("pending", local["coast"]["living"])
+                else:
+                    # The unit's own thermostat stopped after a strengthening, not the controller.
+                    self.assertEqual(local["coast"]["living"]["modes"], {})
+                    self.assertNotIn("pending", local["coast"]["living"])
 
     def test_restart_within_the_window_still_counts_the_reports_before_it(self):
         lounge = {"lounge": [[100, 24.2], [400, 24.0], [700, 23.6]]}

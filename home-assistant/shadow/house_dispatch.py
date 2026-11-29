@@ -82,14 +82,15 @@ def final_gate(candidate, now, live, readings, connected, state, configurations,
             scope = trace["action_scopes"].get(room)
             zone = trace["zones"].get(scope["zone"]) if scope else None
             direction = value if kind == "mode" else mode
+            owners = {trace["owner"], *trace.get("co_owners", ())}
             if (not zone or not zone["qualified"] or zone["paused"] or zone["direction"] != direction
-                    or scope["zone"] != trace["owner"] or room not in trace["feasible"].get(scope["zone"], ())):
+                    or scope["zone"] not in owners or room not in trace["feasible"].get(scope["zone"], ())):
                 return "区域需求或作用范围已变化"
             if scope["zone"] != home and not allows_assistance(local, direction):
                 return "本区无已确认同向需求，暂停跨区加码"
             modes = {unit: live[unit]["adapter"]["mode"] for unit in connected}
             if any(m not in {direction, "off", "fan_only"} and not opposing_allowed(
-                    room, scope["zone"], unit, modes, trace["zones"], topology, trace["output_evidence"])
+                    room, scope["zone"], unit, modes, trace["zones"], topology, trace.get("assisting", ()))
                    for unit, m in modes.items() if unit != room):
                 return "等待相反输出有序退出"
         if power_endpoint := shadow.get("live_power_endpoint"):

@@ -79,7 +79,10 @@ def configure_audit():
 
 def audit(event, **fields):
     if AUDIT.isEnabledFor(logging.INFO):
-        AUDIT.info(encode(dict(at=time(), event=event, **RELEASE, **fields)))
+        record = dict(at=time(), event=event, **RELEASE)
+        # A field named like one of the record's own keys must not abort the control cycle.
+        record.update((key, value) for key, value in fields.items() if key not in record)
+        AUDIT.info(encode(record))
 
 
 def audit_error(event, error, **fields):
@@ -215,7 +218,8 @@ def reconcile_report(state, room, values, now):
             entry["retry_at"] = now + reconcile_setting("start_retry_backoff_seconds") * 2**(count-1)
         failures[room] = entry
         park_from_report(state, room, values, last["value"], last["proxy_at"])
-        audit("start_unverified", room=room, previous=previous, reported=signature, **entry)
+        audit("start_unverified", room=room, previous=previous, reported=signature,
+              **{key: value for key, value in entry.items() if key != "at"})
         return
     overrides[room] = {"at": now, "until": now + reconcile_setting("external_override_seconds"),
                        "previous": previous, "reported": signature}
@@ -484,7 +488,8 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
         if TOPOLOGY is not None:
             binding = member.get("control") or {}
             home_zone = trace["zones"][home]
-            unassigned = zone_name != trace["owner"] or room not in trace["feasible"].get(zone_name, ())
+            owners = {trace["owner"], *trace.get("co_owners", ())}
+            unassigned = zone_name not in owners or room not in trace["feasible"].get(zone_name, ())
             # An overdue report holds the allocation back; the start keeps its initial setting for the next report.
             overdue = zone.get("report_overdue") or home_zone.get("report_overdue")
             invalid = (unassigned and not overdue or binding.get("definition") != TOPOLOGY["action_versions"][room]
@@ -555,6 +560,7 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
         current = live[room]["adapter"]["setpoint"]
         target = live[room]["signature"][4]
         overdue = False
+        zone_need = need
         if TOPOLOGY is not None:
             binding = member.get("control") or {}
             zone_name = binding.get("zone")
@@ -562,11 +568,14 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
             home_zone = trace["zones"][TOPOLOGY["actuators"][room]["zone"]]
             # An overdue zone is not allocated; its start may still ease to a weaker initial setting.
             overdue = zone is not None and bool(zone.get("report_overdue") or home_zone.get("report_overdue"))
-        if (mode != batch["mode"] or need != mode and not overdue
+            owners = {trace["owner"], *trace.get("co_owners", ())}
+            if zone is not None and zone_name in trace.get("co_owners", ()):
+                zone_need = zone["direction"]
+        if (mode != batch["mode"] or zone_need != mode and not overdue
                 or (state.get("gentle") is not None and state["gentle"]["unit"] != room)):
             continue
         if TOPOLOGY is not None:
-            if (zone is None or zone_name != trace["owner"] and not overdue or not zone["qualified"]
+            if (zone is None or zone_name not in owners and not overdue or not zone["qualified"]
                     or zone["source_version"] != binding.get("source_version") or zone["target"] != binding.get("target")):
                 continue
             initial = (learned_initial(room, mode, home_zone, state["closed_loop"], ROOMS[room]["soft_limits"][mode])
@@ -585,7 +594,7 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
             if overdue:
                 details[room]["status"] = "测点超过常规间隔未上报，暂缓加强初值"
                 continue
-            if need != mode or TOPOLOGY is None and any(live[peer]["adapter"]["mode"] not in {mode, "off", "fan_only"}
+            if zone_need != mode or TOPOLOGY is None and any(live[peer]["adapter"]["mode"] not in {mode, "off", "fan_only"}
                                    for peer in connected - {room}):
                 details[room]["status"] = "等待本模式的全屋需求并确认无反向设备"
                 continue

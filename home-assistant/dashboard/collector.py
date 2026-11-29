@@ -124,6 +124,10 @@ ACTUATOR_STATUS_LABELS = {
     "observe_local_response": "等待动作后观察期与新室温上报",
     "wait_overdue_report": "测点超过常规间隔未上报，暂停加码与启机",
     "hold_effective_setting": "维持当前有效设温",
+    "ease_and_hold": "到温后退到最弱设温并保持运行，由空调自身温控低功率接续",
+    "hold_at_weakest_setting": "保持最弱设温运行，未越过理想带不停机",
+    "exit_idle_hold": "最弱设温下长时间无运行功率，停机",
+    "wait_output_after_command": "上次加码后尚未出现运行功率，暂不继续加码",
     "verify_previous_yielding_action": "核验前一次交接减载反馈",
 }
 
@@ -131,6 +135,7 @@ PURPOSE_LABELS = {
     "zone_strengthen": "区域偏差恢复加码",
     "zone_reduce": "过冲 / 邻区风险减载",
     "min_run_easing": "最短运行保护期间减载",
+    "hold_easing": "到温后退到最弱设温保持运行",
     "energy_start": "按需启机",
     "energy_off": "保护 / 退载停机",
     "handoff_reduce": "双向交接 · 对侧减载",

@@ -22,8 +22,9 @@ MODEL_VERSION = 1
 MODES = ("heat", "cool")
 SIGN = {"heat": 1, "cool": -1}
 MODEL_DEFAULTS = {"model_active": 0, "model_min_samples": 48, "model_min_running_samples": 24,
-                  "model_ready_margin": 0.9, "model_prior_gain": 8, "model_max_interval_seconds": 1800,
-                  "influence_negligible": 0.15, "influence_significant": 0.3, "influence_min_excitation": 6}
+                  "model_ready_margin": 0.8, "model_prior_gain": 8, "model_max_interval_seconds": 1800,
+                  "influence_negligible": 0.15, "influence_significant": 0.3, "influence_min_excitation": 6,
+                  "influence_plausible_margin": 0.3}
 MIN_INTERVAL_SECONDS = 120
 SETTLE_SECONDS = (450, 1200)
 ENVIRONMENT_HOLD_SECONDS = 7200
@@ -381,7 +382,10 @@ def influence(state, topology, policy):
     """Learned influence of each unit and mode on each other zone relative to its home zone.
 
     A ratio is reported only when the unit's home response has the expected
-    sign with at least three standard deviations and enough excitation.
+    sign with at least three standard deviations and enough excitation. A ratio
+    confidently above the configured influence or zone connection plus
+    `influence_plausible_margin` is implausible, most likely a shared drift such
+    as the house cooling at night, and is never used.
     """
     result = {}
     if not isinstance(state, dict) or state.get("version") != MODEL_VERSION:
@@ -389,6 +393,7 @@ def influence(state, topology, policy):
     zones = state["zones"]
     minimum = setting(policy, "influence_min_excitation")
     negligible, significant = setting(policy, "influence_negligible"), setting(policy, "influence_significant")
+    margin, links = setting(policy, "influence_plausible_margin"), topology.get("links", {})
     for unit, actuator in topology["actuators"].items():
         home = zones.get(actuator["zone"])
         for mode in MODES:
@@ -406,21 +411,23 @@ def influence(state, topology, policy):
                 ratio = zone["theta"][i]/reference
                 std = sqrt(max(zone["covariance"][i][i], 0.0)+ratio**2*spread)/abs(reference)
                 excited = zone["excited"].get(unit, {}).get(mode, 0) >= minimum
+                bound = max(actuator["influences"].get(key, 0), links.get(tuple(sorted((actuator["zone"], key))), 0))+margin
                 status = ("negligible" if excited and abs(ratio)+2*std < negligible else
+                          "implausible" if excited and ratio-2*std > bound else
                           "significant" if excited and ratio-2*std > significant else "uncertain")
                 result[(unit, mode, key)] = {"ratio": ratio, "std": std, "status": status}
     return result
 
 
 def trusted(learned, state, topology):
-    """Learned influence whose source and affected zones both have ready models."""
+    """Plausible learned influence whose source and affected zones both have ready models."""
     zones = state.get("zones", {}) if isinstance(state, dict) else {}
 
     def ready(key):
         return bool((zones.get(key) or {}).get("ready"))
 
     return {(unit, mode, zone): entry for (unit, mode, zone), entry in learned.items()
-            if ready(topology["actuators"][unit]["zone"]) and ready(zone)}
+            if entry["status"] != "implausible" and ready(topology["actuators"][unit]["zone"]) and ready(zone)}
 
 
 def negligible(learned, unit, mode, zone):

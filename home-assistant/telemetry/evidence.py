@@ -25,7 +25,7 @@ ROOM_FIELDS = "room_c target_c mode_reported setpoint_reported power_w ready tem
 COMMAND_FIELDS = "room kind value before sent_at status purpose transaction target_at_send expected before_room_c before_watts before_mode_at followup physical_verified proxy_at relay_at http control peak_watts"
 SHADOW_FIELDS = "power_evidence_status observed_at power_report_at power_report_w watts low_power_cutoff reversal_low_cutoff low_power_seconds above_low_seconds above_high_seconds power_evidence measured target temperature_report_at temperature_source reported_mode from_setpoint source_fresh outdoor model model_at release_commit policy_revision learning_error"
 SAMPLE_FIELDS = "room tick measured desired reported adapter_mode watts outdoor temp_report quality"
-DECISION_FIELDS += " season zone_model home_response setpoint_offsets coast report_intervals"
+DECISION_FIELDS += " season zone_model home_response setpoint_offsets coast report_intervals co_owners assisting"
 ZONE_FIELDS += " fusion model_trend model_hold recent_trend report_overdue"
 MODEL_FIELDS = ("active ready ready_running used updates settled unscored running_settled sigma sigma_running mae running_mae coverage "
                 "ratio std trusted errors error failover estimated offset pairs model summary")

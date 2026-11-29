@@ -19,10 +19,11 @@ OFFSET_SETTLE_SECONDS = 300
 OFFSET_IDLE_FRACTION = 0.7
 OFFSET_HALF_LIFE_SECONDS = 3*86400
 OFFSET_MIN_EVIDENCE = 5
-OFFSET_BOUND_EVIDENCE = 2
+OFFSET_BOUND_EVIDENCE = 5
 OFFSET_MAX_CONTRADICTION = 0.05
 COAST_MIN_SAMPLES = 3
 COAST_ALPHA = 0.2
+COAST_EASED_SECONDS = 600
 REPORT_INTERVAL_HISTORY = 48
 REPORT_INTERVAL_MIN = 6
 REPORT_INTERVAL_RANGE = (60, 3600)
@@ -155,6 +156,12 @@ def track(row, observation, target, estimate, paused, now, policy):
     duration = now-outside[-1] if outside else 0
     enough = (len(outside) >= 2 and duration >= policy["tracking_dwell_seconds"]
               and span >= policy["tracking_report_span_seconds"])
+    if (not enough and estimate is not None and len(outside) >= 2 and span >= policy["tracking_report_span_seconds"]
+            and duration >= policy.get("predictive_dwell_seconds", policy["tracking_dwell_seconds"])):
+        # A zone moving away from its target faster than its trend is uncertain is confirmed before the full dwell.
+        drift = -sign*estimate["delta"]
+        enough = (drift >= max(policy["minimum_progress_c"], estimate["uncertainty"])
+                  and abs(error)+drift >= policy["ideal_band"]-TEMP_EPSILON)
     if episode.get("direction") != mode:
         row.pop("recovery", None)
         episode = {}
@@ -217,7 +224,19 @@ def setting_effect(actions, now, observations, topology, state, policy, readings
 
 SEASON_DEFAULTS = {"cooling_weather_enter_delta_c": 0, "cooling_weather_exit_delta_c": -2,
                    "heating_weather_enter_delta_c": -10, "heating_weather_exit_delta_c": -6,
-                   "off_season_band_c": 1.5, "season_memory_seconds": 21600}
+                   "off_season_band_c": 0.8, "season_memory_seconds": 21600}
+
+
+def outdoor_estimate(environment, policy=POLICY):
+    """The coolest fresh environment reading, or their median with `season_environment_median` set.
+
+    Sun and building heat push an environment reading up, never down, so the
+    coolest fresh point is the least biased estimate of the outdoor temperature.
+    """
+    fresh = [row["value"] for row in environment.values() if row["quality"] == "fresh"]
+    if not fresh:
+        return None
+    return median(fresh) if policy.get("season_environment_median", 0) else min(fresh)
 
 
 def season(environment, targets, state, now, policy=POLICY):
@@ -227,7 +246,7 @@ def season(environment, targets, state, now, policy=POLICY):
     fresh = [row for row in environment.values() if row["quality"] == "fresh"]
     known = [target for target in targets if target is not None]
     if fresh and known:
-        outdoor, reference = median(row["value"] for row in fresh), median(known)
+        outdoor, reference = outdoor_estimate(environment, policy), median(known)
         gap = outdoor-reference
         mode = memory["mode"]
         if (mode == "cool" and gap < limits["cooling_weather_exit_delta_c"]
@@ -520,9 +539,19 @@ def learned_initial(room, mode, zone, state, limits, policy=POLICY):
     learned = state.get("maintenance", {}).get(room, {}).get(mode)
     resting = resting_setting(room, mode, zone, state)
     chosen = round(zone["target"] if resting is None else resting)
+    if resting is None and fast_unit(state, room, mode, policy):
+        # Started at the target, a unit that moves its zone fast runs at full output into an overshoot.
+        chosen -= DIRECTION[mode]*policy.get("fast_unit_initial_offset_c", 0)
     if learned and learned["source_version"] == zone["source_version"] and learned["target"] == zone["target"]:
         chosen = max(chosen-policy["ordinary_step"], min(chosen+policy["ordinary_step"], learned["setpoint"]))
     return max(bounds[0], min(bounds[1], chosen))
+
+
+def fast_unit(local, room, mode, policy=POLICY):
+    """Whether the learned home response of a unit reaches `fast_unit_rate_c` over the forecast window."""
+    entry = ((local.get("home_response") or {}).get(room) or {}).get(mode)
+    return bool(entry and entry["samples"] >= HOME_RESPONSE_MIN_SAMPLES
+                and entry["rate"] >= policy.get("fast_unit_rate_c", float("inf")))
 
 
 def assistance_initial(mode, home_zone, limits, policy=POLICY, resting=None):
@@ -605,19 +634,21 @@ def public_home_response(memory):
 
 
 def learn_coast(local, topology, live, readings, parked, actions, now, policy=POLICY):
-    """Learn how far each unit's own zone keeps moving after the unit stops from running.
+    """Learn how far each unit's own zone keeps moving after the unit's compressor stops.
 
-    A stop counts when the unit's last running power report in that mode came
-    within POWER_REPORT_GAP_SECONDS of it. Its coast is how far past the last
-    zone report before the stop the zone moves until it turns back by
-    `minimum_progress_c` or `sparse_report_age_seconds` pass. The window ends
-    early when the unit runs again or another unit influencing the zone starts
-    or strengthens, and the stop is skipped when such a unit drew running power
-    during it. A stop stays pending until its window ends, also once the unit is
-    no longer parked, and is dropped with a new zone definition. Each stop
-    counts once. The mean, and from the second stop the absolute deviation from
-    it, are averaged with weight COAST_ALPHA after the first samples. Entries of
-    units no longer configured, or of another zone definition, are dropped.
+    A stop counts from the unit's last running power report in that mode: when
+    the unit is switched off at most COAST_EASED_SECONDS after that report, and
+    when a unit eased by its last command keeps its mode but stops drawing
+    running power. Its coast is how far past the last zone report before the
+    compressor stopped the zone moves until it turns back by `minimum_progress_c`
+    or `sparse_report_age_seconds` pass. The window ends early when the unit
+    runs again or another unit influencing the zone starts or strengthens, and
+    the stop is skipped when such a unit drew running power during it. A stop
+    stays pending until its window ends, also once the unit is no longer
+    parked, and is dropped with a new zone definition. Each run counts once.
+    The mean, and from the second stop the absolute deviation from it, are
+    averaged with weight COAST_ALPHA after the first samples. Entries of units
+    no longer configured, or of another zone definition, are dropped.
     """
     memory = local.setdefault("coast", {})
     for room in list(memory):
@@ -632,19 +663,41 @@ def learn_coast(local, topology, live, readings, parked, actions, now, policy=PO
         pending = memory[room].get("pending")
         if pending is not None and pending.get("definition") != definition:
             memory[room]["off_at"] = pending["off_at"]
+            memory[room]["counted"] = pending.get("from", pending["off_at"])
             del memory[room]["pending"]
     for room, unit in topology["actuators"].items():
         if room not in live:
             continue
-        adapter, track = live[room]["adapter"], memory.setdefault(room, {"modes": {}})
-        stop, run = parked.get(room), track.get("run")
+        adapter, shadow, track = live[room]["adapter"], readings.get(room) or {}, memory.setdefault(room, {"modes": {}})
+        stop, run, pending = parked.get(room), track.get("run"), track.get("pending") or {}
+        definition = topology["zone_versions"][unit["zone"]]
+        counted = (track.get("counted"), pending.get("from"))
         if (stop is not None and stop["mode"] in ACTIVE
-                and stop["off_at"] not in (track.get("off_at"), (track.get("pending") or {}).get("off_at"))):
-            track["pending"] = {"off_at": stop["off_at"], "mode": stop["mode"],
-                                "definition": topology["zone_versions"][unit["zone"]], "running": run is not None
-                                and run[0] == stop["mode"] and abs(stop["off_at"]-run[2]) <= POWER_REPORT_GAP_SECONDS}
+                and stop["off_at"] not in (track.get("off_at"), pending.get("off_at"))):
+            ended = run[2] if run is not None and run[0] == stop["mode"] else None
+            lag = stop["off_at"]-ended if ended is not None else None
+            # After an easing the compressor stopped before the unit was switched off.
+            start = ended if lag is not None and lag > POWER_REPORT_GAP_SECONDS else stop["off_at"]
+            if start not in counted or start == stop["off_at"]:
+                track["pending"] = {"off_at": stop["off_at"], "from": start, "mode": stop["mode"], "definition": definition,
+                                    "running": lag is not None and -POWER_REPORT_GAP_SECONDS <= lag <= COAST_EASED_SECONDS}
+            elif pending:
+                pending["off_at"] = stop["off_at"]
+            else:
+                # The run was already counted while the unit kept its mode.
+                track["off_at"] = stop["off_at"]
+        elif run is not None and adapter.get("mode") == run[0] and not pending and run[2] not in counted:
+            last = (shadow.get("power_evidence") or {}).get("last_report")
+            watts = numeric(adapter.get("power"))
+            high = ((shadow.get("power_evidence") or {}).get("bands", {}).get("high") or {}).get("threshold")
+            own = next((a for a in reversed(actions) if a["room"] == room), None)
+            if (last is not None and last > run[2] and watts is not None and high is not None and watts <= high
+                    and own is not None and own["kind"] == "temperature" and not is_strengthening(own)
+                    and own["proxy_at"] <= run[2]+POWER_REPORT_GAP_SECONDS):
+                track["pending"] = {"off_at": run[2], "from": run[2], "mode": run[0], "definition": definition,
+                                    "running": True, "held": True}
         pending = track.get("pending")
-        if pending is not None and "resumed" not in pending and adapter.get("mode") in ACTIVE:
+        if pending is not None and "resumed" not in pending and not pending.get("held") and adapter.get("mode") in ACTIVE:
             changed = adapter.get("last_mode_change")
             pending["resumed"] = min(now, changed) if changed is not None and changed > pending["off_at"] else now
     for room in topology["actuators"]:
@@ -661,10 +714,13 @@ def learn_coast(local, topology, live, readings, parked, actions, now, policy=PO
             track["run"] = [adapter["mode"], report, report]
         else:
             run[2] = max(run[2], report)
+        own = track.get("pending")
+        if own is not None and own.get("held") and report > own["from"]:
+            own.setdefault("resumed", report)
         # A later run would replace this one, so the stops it disturbs note it now.
         for peer, other in memory.items():
             pending = other.get("pending")
-            if (peer != room and pending is not None and report > pending["off_at"]
+            if (peer != room and pending is not None and report > pending.get("from", pending["off_at"])
                     and topology["actuators"][peer]["zone"] in topology["actuators"][room]["influences"]):
                 pending["disturbed_at"] = min(pending.get("disturbed_at", report), report)
     window = policy["sparse_report_age_seconds"]
@@ -674,14 +730,15 @@ def learn_coast(local, topology, live, readings, parked, actions, now, policy=PO
         if pending is None:
             continue
         off, mode, key = pending["off_at"], pending["mode"], unit["zone"]
+        start = pending.get("from", off)
         direction = DIRECTION[mode]
         points = local.get("trackers", {}).get(key, {}).get("points", [])
-        reference = next((p for p in reversed(points) if p[0] <= off), None)
-        cut = min([a["proxy_at"] for a in actions if a["proxy_at"] > off and (
+        reference = next((p for p in reversed(points) if p[0] <= start), None)
+        cut = min([a["proxy_at"] for a in actions if a["proxy_at"] > start and (
                    a["kind"] == "mode" and a["value"] in ACTIVE if a["room"] == room
-                   else key in topology["actuators"][a["room"]]["influences"] and is_strengthening(a))], default=off+window)
-        end = min(off+window, cut, pending.get("resumed", cut))
-        after = [value for at, value in points if off < at <= end] if reference else []
+                   else key in topology["actuators"][a["room"]]["influences"] and is_strengthening(a))], default=start+window)
+        end = min(start+window, cut, pending.get("resumed", cut))
+        after = [value for at, value in points if start < at <= end] if reference else []
         extreme, turned = reference[1] if reference else None, False
         for value in after:
             if direction*(value-extreme) > 0:
@@ -691,12 +748,12 @@ def learn_coast(local, topology, live, readings, parked, actions, now, policy=PO
                 break
         if not turned and now < end:
             continue
-        track["off_at"] = off
+        track["off_at"], track["counted"] = off, start
         del track["pending"]
         disturbed = pending.get("disturbed_at", end+1) <= end or any(
-            other.get("run") and other["run"][2] >= off and other["run"][1] <= end
+            other.get("run") and other["run"][2] >= start and other["run"][1] <= end
             for peer, other in memory.items() if peer != room and key in topology["actuators"][peer]["influences"])
-        if not pending["running"] or not after or off-reference[0] > window or disturbed:
+        if not pending["running"] or not after or start-reference[0] > window or disturbed:
             continue
         sample = max(0.0, direction*(extreme-reference[1]))
         entry = track["modes"].setdefault(mode, {"definition": topology["zone_versions"][key],
@@ -729,6 +786,12 @@ def running_coast(local, room, mode, now):
     if not run or run[0] != mode or now-run[2] > POWER_REPORT_GAP_SECONDS:
         return 0.0
     return coast_margin(local, room, mode)
+
+
+def last_running_report(local, room, mode):
+    """When the unit last reported running power in `mode`, from the run its coast tracking follows."""
+    run = ((local.get("coast") or {}).get(room) or {}).get("run")
+    return run[2] if run and run[0] == mode else None
 
 
 def public_coast(memory):
@@ -853,17 +916,29 @@ def peer_risk(room, zone_key, mode, zones, topology, policy, learned=None):
     return limits
 
 
-def opposing_allowed(room, zone_key, peer, modes, zones, topology, output):
-    settings = topology.get("opposite_operation", {})
-    if not settings.get("enabled", False) or not output.get(peer):
-        return False
+def separated(zone_key, rooms, other_zone, other_rooms, topology):
+    """Whether two zones and the units serving them stay within `max_cross_influence` of each other."""
     units = topology["actuators"]
-    peer_zone = units[peer]["zone"]
-    ceiling = settings.get("max_cross_influence", 0.1)
-    return (peer_zone != zone_key and zones[peer_zone]["qualified"] and zones[peer_zone]["direction"] == modes[peer]
-            and topology["links"].get(tuple(sorted((peer_zone, zone_key))), 0) <= ceiling
-            and units[room]["influences"].get(peer_zone, 0) <= ceiling
-            and units[peer]["influences"].get(zone_key, 0) <= ceiling)
+    ceiling = topology.get("opposite_operation", {}).get("max_cross_influence", 0.1)
+    return (zone_key != other_zone and topology["links"].get(tuple(sorted((zone_key, other_zone))), 0) <= ceiling
+            and all(units[r]["influences"].get(other_zone, 0) <= ceiling for r in rooms)
+            and all(units[r]["influences"].get(zone_key, 0) <= ceiling for r in other_rooms))
+
+
+def opposing_allowed(room, zone_key, peer, modes, zones, topology, assisting=()):
+    """Whether `peer` may keep its opposite mode while `room` serves `zone_key`.
+
+    With opposite operation enabled, a peer serving its own zone may run or idle
+    in the opposite mode when the two zones and units are separated, as long as
+    its zone does not ask for the opposite of its mode. A peer helping another
+    zone always yields.
+    """
+    if not topology.get("opposite_operation", {}).get("enabled", False) or peer in assisting:
+        return False
+    peer_zone = topology["actuators"][peer]["zone"]
+    zone = zones[peer_zone]
+    return (zone["quality"] == "fresh" and not zone["paused"] and zone["direction"] in {None, modes[peer]}
+            and separated(zone_key, [room], peer_zone, [peer], topology))
 
 
 def response_ready(now, zone, action, wait, lag=0):
@@ -873,6 +948,14 @@ def response_ready(now, zone, action, wait, lag=0):
 def is_strengthening(action):
     return (action["value"] in ACTIVE if action["kind"] == "mode" else
             increases_output(action["before"][0], action["before"][1], action["value"]))
+
+
+def last_request(actions, room):
+    """When the unit was last asked for more output, unless a reduction followed; initial settings do not count."""
+    for action in reversed(actions):
+        if action["room"] == room and action["purpose"] not in {"reversal_initial", "initial_safety_easing"}:
+            return action["proxy_at"] if is_strengthening(action) else None
+    return None
 
 
 def strengthened_last(actions):
@@ -910,8 +993,7 @@ def assistance_run(room, home, mode, setting, actions):
 def allocation_scope(room, zone, zones, environment, topology):
     return {"unit": room, "zone": zone, "target": zones[zone]["target"], "source_version": zones[zone]["source_version"],
             "definition": topology["action_versions"][room], "learning_version": topology["learning_versions"][room],
-            "at": zones[zone]["at"], "before_c": zones[zone]["measured"],
-            "weather_c": next((v["value"] for v in environment.values() if v["quality"] == "fresh"), None)}
+            "at": zones[zone]["at"], "before_c": zones[zone]["measured"], "weather_c": outdoor_estimate(environment)}
 
 
 def maintain_setting(now, room, mode, setting, zone, local, readings, other_output, policy, learning_version):
@@ -933,7 +1015,7 @@ def maintain_setting(now, room, mode, setting, zone, local, readings, other_outp
 
 
 def comparison_rank(options, zone, mode, environment, local, policy):
-    outdoor = next((v["value"] for v in environment.values() if v["quality"] == "fresh"), None)
+    outdoor = outdoor_estimate(environment, policy)
     scores = {}
     for room in options:
         samples = [e for e in local.get("effects", {}).values() if e["unit"] == room and e["mode"] == mode and e["useful"]
@@ -998,7 +1080,8 @@ def yielding_safe(zone, direction, policy):
     return deficit+risk < policy["comfort_band"]-TEMP_EPSILON
 
 
-def conflict_options(demands, modes, live, readings, feasible, zones, output, control_ready, topology, configurations, parked, now, policy):
+def conflict_options(demands, modes, live, readings, feasible, zones, control_ready, topology, configurations, parked, now, policy,
+                     assisting=()):
     options, blocked = {}, {}
     units = topology["actuators"]
     for zone in demands:
@@ -1012,7 +1095,7 @@ def conflict_options(demands, modes, live, readings, feasible, zones, output, co
                     mode == "off" and room in parked):
                 continue
             blockers = [r for r, m in modes.items() if r != room and m not in {direction, "off", "fan_only"}
-                        and not opposing_allowed(room, zone, r, modes, zones, topology, output)]
+                        and not opposing_allowed(room, zone, r, modes, zones, topology, assisting)]
             if any(modes[r] not in ACTIVE or not control_ready.get(r) or r not in readings or
                    readings[r].get("reversal_low_cutoff") is None or
                    not current_power_evidence(now,live[r],readings[r]) or
@@ -1115,6 +1198,9 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
     modes = {room: live[room]["adapter"]["mode"] for room in connected}
     output = {room: mode in ACTIVE and room in readings and credible_output(now, live[room], readings[room])
               for room, mode in modes.items()}
+    assisting = {room for room, mode in modes.items()
+                 if mode in ACTIVE and numeric(live[room]["adapter"]["setpoint"]) is not None and assistance_run(
+                     room, units[room]["zone"], mode, numeric(live[room]["adapter"]["setpoint"]), actions)[0] is not None}
     duration = policy["peer_fairness_wait_seconds"]
     candidates, reasons, scopes = [], {}, {}
     demands = sorted((key for key, z in zones.items() if z["qualified"]), key=lambda key: (
@@ -1155,12 +1241,20 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
     contest = len({zones[key]["direction"] for key in electable}) > 1
     blocked = {}
     contender = local.get("owner")
+    co_owners = {}
     if contest:
-        options, blocked = conflict_options(electable,modes,live,readings,actionable,zones,output,control_ready,topology,
-                                            configurations,state["parked"],now,policy)
+        options, blocked = conflict_options(electable,modes,live,readings,actionable,zones,control_ready,topology,
+                                            configurations,state["parked"],now,policy,assisting)
         owner = contest_owner(electable,options,local,actions,zones,now,policy)
         handoff = handoff_step(owner,options.get(owner),zones,modes,live,readings,actions,ready,topology,local,now,policy)
         elected = options[owner][0] if owner is not None else None
+        if owner is not None and topology.get("opposite_operation", {}).get("enabled", False):
+            # An opposite demand of a separated zone is served by its own unit at the same time.
+            for key in electable:
+                choice = options.get(key)
+                if (choice is not None and not choice[1] and zones[key]["direction"] != zones[owner]["direction"]
+                        and units[choice[0]]["zone"] == key and separated(owner, feasible[owner], key, [choice[0]], topology)):
+                    co_owners[key] = choice[0]
     else:
         owner = next((key for key in electable if feasible[key]),None)
         # Once an off is in the journal its low-power gate remains in force,
@@ -1177,9 +1271,10 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                  recent_effects=list(local.get("effects", {}).values())[-8:], uncertain_zones=sorted(uncertain),
                  handoff=handoff, conflict=contest, yielding_blocks=blocked, elected=elected, zone_model=model_summary,
                  home_response=public_home_response(response), setpoint_offsets=public_setpoint_offsets(offsets),
-                 coast=public_coast(coasts), report_intervals=public_report_intervals(intervals))
+                 coast=public_coast(coasts), report_intervals=public_report_intervals(intervals),
+                 co_owners=sorted(co_owners), assisting=sorted(assisting))
     for key in demands:
-        if key != owner:
+        if key != owner and key not in co_owners:
             zones[key].update(intent="limited", reason="unconfirmed_influencing_equipment" if key in uncertain else
                               "report_overdue" if key in stale else
                               blocked.get(key, "conflicting_priority" if feasible[key] else "no_safe_equipment"))
@@ -1188,6 +1283,8 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
         home = unit["zone"]
         serve = (owner if owner in unit["influences"] and not zone_model.negligible(gated, room, need, owner)
                  else home)
+        room_need = zones[serve]["direction"] if serve in co_owners else need
+        served = owner == serve or co_owners.get(serve) == room
         local_zone, zone = zones[home], zones[serve]
         mode, setting = modes[room], numeric(live[room]["adapter"]["setpoint"])
         if not ready.get(room) or local_zone["paused"] or local_zone["quality"] != "fresh" or local_zone["target"] is None:
@@ -1195,7 +1292,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
             continue
         row = readings[room]
         scopes[room] = allocation_scope(room, serve, zones, environment, topology)
-        scopes[room]["mode"] = need if mode == "off" else mode
+        scopes[room]["mode"] = room_need if mode == "off" else mode
         power = row.get("power_evidence") or {}
         scopes[room]["power_context"] = power.get("context")
         trace["equipment"][room] = {"power_context": power.get("context"), "power_at": power.get("last_report"),
@@ -1206,24 +1303,25 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                         and is_strengthening(a)), None)
         trace["observations_after"][room] = {"zone_report": zone["at"], "last_increase": last_up["proxy_at"] if last_up else None,
                                               "own_command": own["proxy_at"] if own else None}
-        risks = (peer_risk(room, serve, need if need in ACTIVE else mode, zones, topology, policy, gated)
-                 if mode in ACTIVE or need in ACTIVE else [])
+        risks = (peer_risk(room, serve, room_need if room_need in ACTIVE else mode, zones, topology, policy, gated)
+                 if mode in ACTIVE or room_need in ACTIVE else [])
         trace["risks"][room] = risks
         active_risk = peer_risk(room, home, mode, zones, topology, policy, gated) if mode in ACTIVE else []
         own_critical_need = (mode in ACTIVE and local_zone.get("error") is not None and
                              DIRECTION[mode]*local_zone["error"] >= policy["comfort_band"]-TEMP_EPSILON)
         red_risk = any(r["reason"] == "peer_comfort_risk" for r in active_risk) and not own_critical_need
-        opposite = {peer for peer, m in modes.items() if peer != room and m not in {"off", "fan_only", need}
-                    and not opposing_allowed(room, serve, peer, modes, zones, topology, output)}
+        opposite = {peer for peer, m in modes.items() if peer != room and m not in {"off", "fan_only", room_need}
+                    and not opposing_allowed(room, serve, peer, modes, zones, topology, assisting)}
         own_wait = response_ready(now, local_zone, own, policy["feedback_wait_seconds"], feedback_lag(intervals, home))
         up_wait = response_ready(now, zone, last_up, policy["feedback_wait_seconds"], feedback_lag(intervals, serve))
         handoff_wait = (handoff is not None and handoff["phase"] != "serve"
-                        or need in ACTIVE and exit_wait(room,need,now,live,readings,state,policy))
+                        or room_need in ACTIVE and exit_wait(room,room_need,now,live,readings,state,policy))
         # Stale readings may still justify less output, never more.
         overdue = local_zone["report_overdue"] or zone["report_overdue"]
-        can_strengthen = (owner == serve and room in feasible.get(serve, ()) and not opposite and own_wait and up_wait
-                          and not overdue and not handoff_wait and (elected is None or room == elected))
-        if last_up is not None and not up_wait and owner == serve:
+        can_strengthen = (served and room in feasible.get(serve, ()) and not opposite and own_wait and up_wait
+                          and not overdue and not handoff_wait
+                          and (elected is None or room == elected or co_owners.get(serve) == room))
+        if last_up is not None and not up_wait and served:
             zone["intent"] = "observe"
         priority = unit.get("priority", 0)
         rank = (int(home != serve), round(energy_scores.get(room, float("inf")), 4),
@@ -1250,8 +1348,11 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                     reasons[room]="verify_previous_yielding_action"
             continue
         if mode == "off":
-            live_same = [r for r in feasible.get(serve, ()) if modes[r] == need and r != room]
-            idle = {peer for peer in live_same if unpowered(now, peer, need, zone, live, readings, actions, policy)}
+            # A zone's own unit does not wait for a weaker unit that only reaches it partly.
+            live_same = [r for r in feasible.get(serve, ()) if modes[r] == room_need and r != room
+                         and (not policy.get("own_unit_first", 0)
+                              or units[r]["influences"].get(serve, 0) >= unit["influences"].get(serve, 0))]
+            idle = {peer for peer in live_same if unpowered(now, peer, room_need, zone, live, readings, actions, policy)}
             if live_same:
                 # A local primary that is responding gets a full measured window.
                 # A saturated, inactive, or ineffective unit need not hold allocation forever.
@@ -1259,7 +1360,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                     setting = numeric(live[peer]["adapter"]["setpoint"])
                     if setting is None:
                         return False
-                    space = automatic_setpoint(setting, DIRECTION[need], configurations[peer]["soft_limits"][need])
+                    space = automatic_setpoint(setting, DIRECTION[room_need], configurations[peer]["soft_limits"][room_need])
                     last_effect = next((v for v in reversed(list(local.get("effects", {}).values()))
                                         if v["unit"] == peer and v["zone"] == serve and v["target"] == zone["target"]), None)
                     return (space is not None and (last_effect is None or last_effect["useful"])
@@ -1267,8 +1368,8 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 if any(capable(peer) for peer in live_same):
                     reasons[room] = "maintain_existing_zone_assignment"
                     continue
-            if can_strengthen and room in state["parked"] and need in live[room]["adapter"]["modes"]:
-                candidates.append((3, rank, room, "mode", need, "energy_start"))
+            if can_strengthen and room in state["parked"] and room_need in live[room]["adapter"]["modes"]:
+                candidates.append((3, rank, room, "mode", room_need, "energy_start"))
                 reasons[room] = "start_beside_unpowered_unit" if idle else "start_for_confirmed_zone_error"
             else:
                 reasons[room] = ("wait_overdue_report" if overdue else
@@ -1286,13 +1387,19 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
         eased = own is not None and own["kind"] == "temperature" and not is_strengthening(own)
         weakest = bounds[1] if mode == "cool" else bounds[0]
 
-        def stop_or_ease(reason):
+        holding = bool(policy.get("ease_hold", 0)) and home == serve
+
+        def stop_or_ease(reason, *, hold=False):
             # While the minimum run time blocks a stop, the weakest soft-limit
-            # setting is the only way to end active output immediately.
-            if (now-live[room]["adapter"]["last_mode_change"] < policy["min_run_seconds"]
-                    and setting != weakest and not increases_output(mode, setting, weakest)):
-                candidates.append((0, rank, room, "temperature", weakest, "min_run_easing"))
-                reasons[room] = "ease_within_minimum_runtime"
+            # setting is the only way to end active output immediately. A held
+            # run eases the same way and then rests on the unit's own thermostat,
+            # which resumes at low output, until the zone passes the ideal band.
+            within = now-live[room]["adapter"]["last_mode_change"] < policy["min_run_seconds"]
+            if (within or hold) and setting != weakest and not increases_output(mode, setting, weakest):
+                candidates.append((0, rank, room, "temperature", weakest, "min_run_easing" if within else "hold_easing"))
+                reasons[room] = "ease_within_minimum_runtime" if within else "ease_and_hold"
+            elif hold and current_excess <= policy["ideal_band"]+TEMP_EPSILON:
+                reasons[room] = "hold_at_weakest_setting"
             else:
                 candidates.append((0, rank, room, "mode", "off", "energy_off"))
                 reasons[room] = reason
@@ -1306,6 +1413,12 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 candidates.append((0, rank, room, "mode", "off", "energy_off"))
                 reasons[room] = "exit_eased_dormant_overrun"
                 continue
+        idle_since = max(live[room]["adapter"]["last_mode_change"], last_running_report(local, room, mode) or 0)
+        if (holding and setting == weakest and not output[room] and not (local_zone["qualified"] and local_zone["direction"] == mode)
+                and now-idle_since >= policy.get("ease_hold_idle_seconds", 3600)):
+            candidates.append((0, rank, room, "mode", "off", "energy_off"))
+            reasons[room] = "exit_idle_hold"
+            continue
         local_prediction = local_zone["response_trend"]
         # The zone keeps moving after this unit stops, so a stop is judged on where it would come to rest.
         expected = expected_excess(local_zone, direction)+running_coast(local, room, mode, now)
@@ -1314,7 +1427,10 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
         direct = (output[room] and high_band.get("seconds", 0) >= configurations[room].get("overshoot_high_power_seconds", 180)
                   and current_excess >= policy["ideal_band"]-TEMP_EPSILON
                   and (local_prediction is None or direction*local_prediction["delta"] > -policy["minimum_progress_c"]))
-        blocks_needed = owner is not None and need != mode and not any(
+        # A separated unit serving its own zone may keep an opposite mode beside the owner's units.
+        others = [r for r in feasible.get(owner, ()) if r != room]
+        tolerated = bool(others) and all(opposing_allowed(r, owner, room, modes, zones, topology, assisting) for r in others)
+        blocks_needed = owner is not None and room_need != mode and not tolerated and not any(
             z["qualified"] and z["direction"] == mode and name in unit["influences"] for name,z in zones.items())
         redundant = (owner is None and priority > 0 and local_zone["intent"] == "maintain" and local_prediction
                      and abs(local_prediction["delta"])+local_prediction["uncertainty"] <= policy["minimum_progress_c"]
@@ -1365,7 +1481,8 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
             elif output[room] and ((eased or proposed is None) and stop or overrun):
                 # One setpoint step at a time cannot stop a projected overrun past the ideal band.
                 stop_or_ease("exit_after_assistance_ended" if assistance_orphaned else
-                             "exit_contrary_or_risky_output" if stop else "exit_projected_overrun")
+                             "exit_contrary_or_risky_output" if stop else "exit_projected_overrun",
+                             hold=holding and helped is None and not (blocks_needed or red_risk or redundant))
             elif output[room] and proposed is not None:
                 candidates.append((1, rank, room, "temperature", proposed, "zone_reduce"))
                 reasons[room] = ("high_power_overrun" if direct else
@@ -1375,7 +1492,11 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
             else:
                 reasons[room] = "wait_verified_output_or_off_proof"
             continue
-        if mode == need and can_strengthen:
+        asked, ran = last_request(actions, room), last_running_report(local, room, mode)
+        # A unit asked for more output that has not drawn running power since gets time to start before more is asked.
+        awaiting = (asked is not None and (ran is None or ran < asked)
+                    and now-asked < policy.get("output_wait_seconds", 0))
+        if mode == room_need and can_strengthen and not awaiting:
             magnitude = policy["ordinary_step"]
             pred = zone["trend"]
             if (not risks and home == serve and abs(zone["error"]) >= policy["large_deviation"] and pred
@@ -1386,7 +1507,8 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 candidates.append((4, rank, room, "temperature", proposed, "zone_strengthen"))
                 reasons[room] = "bounded_zone_correction"
                 continue
-        reasons[room] = (blocked.get(home,"unmet_conflicting_demand") if contest and owner is None and local_zone["recovery_active"] else
+        reasons[room] = ("wait_output_after_command" if mode == room_need and can_strengthen and awaiting else
+                         blocked.get(home,"unmet_conflicting_demand") if contest and owner is None and local_zone["recovery_active"] else
                          "wait_coordinated_exit" if (handoff_wait or opposite) and zone["recovery_active"] else
                          "unmet_conflicting_demand" if contest and any(zones[k]["direction"] == mode for k in demands) else
                          "wait_overdue_report" if overdue else
