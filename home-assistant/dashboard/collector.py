@@ -73,6 +73,7 @@ ZONE_REASON_LABELS = {
     "unconfirmed_influencing_equipment": "影响本区的设备存在未确认指令锁",
     "conflicting_priority": "双区反向需求冲突，等待仲裁轮换",
     "no_safe_equipment": "当前无满足舒适保护的可控设备",
+    "report_overdue": "测点超过常规间隔未上报，暂不参与分配",
     "opposing_output_cannot_yield": "对侧反向运行设备暂不能安全让出",
     "no_comfort_safe_assignment": "无可避免邻区舒适风险的设备分配",
     "handoff_pending": "正在执行对侧设备协调退出交接",
@@ -1630,6 +1631,7 @@ def _infer_next_command(
                 limits = (rooms_cfg.get(room) or {}).get("soft_limits", {}).get(mode)
                 target = member["target"] if member["target"] is not None else act.get("target_c")
                 safety = _initial_safety_setting(mode, act.get("setpoint"), target, limits)
+                zone = home = {}
                 if safety is not None:
                     purpose = "initial_safety_easing"
                     next_val = safety
@@ -1637,6 +1639,7 @@ def _infer_next_command(
                     purpose = "reversal_initial"
                     zone_key = (member.get("control") or {}).get("zone") or act.get("zone")
                     zone = zones_by_key.get(str(zone_key), {})
+                    home = zones_by_key.get(str(act.get("zone")), {})
                     next_val = (
                         member["initial"]
                         if member["initial"] is not None
@@ -1652,30 +1655,47 @@ def _infer_next_command(
                 if next_val is not None:
                     action = _make_action_payload(room, "temperature", next_val, purpose, rooms_cfg, actuators_by_room)
                     rem = float(tx["ready_in_s"])
+                    current = _num(act.get("setpoint"))
+                    held = (current is not None and DIRECTION.get(mode, 0) * (next_val - current) > 0
+                            and bool(zone.get("report_overdue") or home.get("report_overdue")))
+                    blockers = [{
+                        "code": "batch_spacing",
+                        "label": "同组串行发令间隔",
+                        "detail": f"剩余 {_format_duration_zh(rem)}" if rem > 0 else "已满足",
+                        "met": rem <= 0,
+                        "remaining_s": round(rem, 1),
+                        "progress_pct": 100 if rem <= 0 else 40,
+                    }]
+                    if held:
+                        blockers.append({
+                            "code": "report_overdue",
+                            "label": "区域测点按常规间隔上报",
+                            "detail": "超过 2.5 个常规上报间隔未上报，收到新上报后再补发更强的初值",
+                            "met": False,
+                            "remaining_s": None,
+                            "progress_pct": 0,
+                        })
                     return {
                         "stage": "queued_transaction",
                         "stage_label": "事务续步 · 待补发初值",
                         "headline": f"下步事务：{action['display']}",
-                        "summary": f"已确认进入 {MODE_LABELS.get(mode, mode)} 模式，下一轮将自动补发{PURPOSE_LABELS.get(purpose, purpose)}。",
+                        "summary": (
+                            f"已确认进入 {MODE_LABELS.get(mode, mode)} 模式；测点超过常规间隔未上报，收到新上报后再补发{PURPOSE_LABELS.get(purpose, purpose)}。"
+                            if held else
+                            f"已确认进入 {MODE_LABELS.get(mode, mode)} 模式，下一轮将自动补发{PURPOSE_LABELS.get(purpose, purpose)}。"
+                        ),
                         "confidence": "confirmed",
                         "action": action,
-                        "eta_seconds": round(max(rem, next_cycle_in_s or 0.0), 1),
+                        "eta_seconds": None if held else round(max(rem, next_cycle_in_s or 0.0), 1),
                         "eta_note": (
+                            "等待区域测点新上报"
+                            if held else
                             f"批次间隔剩余 {_format_duration_zh(rem)}"
                             if rem > 0
                             else "下一轮 20 秒巡检即可补发"
                         ),
-                        "waiting_for_new_report": False,
-                        "blockers": [
-                            {
-                                "code": "batch_spacing",
-                                "label": "同组串行发令间隔",
-                                "detail": f"剩余 {_format_duration_zh(rem)}" if rem > 0 else "已满足",
-                                "met": rem <= 0,
-                                "remaining_s": round(rem, 1),
-                                "progress_pct": 100 if rem <= 0 else 40,
-                            }
-                        ],
+                        "waiting_for_new_report": held,
+                        "blockers": blockers,
                         "candidates": formatted_candidates,
                         "rejections": [{"action": k, "reason": v} for k, v in rejection_map.items()],
                         "in_flight": None,
@@ -1915,12 +1935,31 @@ def _infer_next_command(
                     "remaining_s": None,
                     "progress_pct": 100 if got_new_report else 0,
                 })
-            if owner_zone.get("report_overdue"):
+            home_zone = zones_by_key.get(chosen_act.get("zone")) or owner_zone
+            if home_zone is not owner_zone and own_cmd is not None:
+                home_interval = home_zone.get("report_interval_s")
+                home_lag = home_interval / 2 if home_interval else 0.0
+                home_rep = home_zone.get("last_report_at")
+                got_home_report = home_rep is not None and home_rep > own_cmd + home_lag
+                if not got_home_report:
+                    waiting_report = True
+                blockers.append({
+                    "code": "new_home_report",
+                    "label": "本机所在区域的动作后新室温上报",
+                    "detail": "已收到动作后新测温" if got_home_report else (
+                        f"需收到动作回显 {_format_duration_zh(home_lag)} 之后的新测温上报（半个常规上报间隔）" if home_lag
+                        else "需收到晚于上次动作回显的新测温上报"),
+                    "met": got_home_report,
+                    "remaining_s": None,
+                    "progress_pct": 100 if got_home_report else 0,
+                })
+            overdue = [z for z in (owner_zone, home_zone) if z.get("report_overdue")]
+            if overdue:
                 waiting_report = True
                 blockers.append({
                     "code": "report_overdue",
                     "label": "区域测点按常规间隔上报",
-                    "detail": "超过 2.5 个常规上报间隔未上报，暂停加码与启机",
+                    "detail": "、".join(dict.fromkeys(z["label"] for z in overdue)) + "超过 2.5 个常规上报间隔未上报，暂停加码与启机",
                     "met": False,
                     "remaining_s": None,
                     "progress_pct": 0,
