@@ -192,6 +192,16 @@ class DashboardCollectorTests(unittest.TestCase):
         self.assertEqual(actuator["learned_offsets"]["cool"], {"offset": 1.65, "low": 1.3, "high": 2.0, "bound": 1.3})
         self.assertEqual(actuator["learned_offsets"]["heat"]["offset"], None)
 
+    def test_zone_view_shows_the_learned_report_interval_and_overdue_flag(self):
+        from dashboard.collector import DEFAULT_POLICY, _build_zone_states
+
+        control = {"zones": {"lounge": {"measured": 24.1, "target": 24.0, "at": 900.0, "quality": "fresh",
+                                         "intent": "maintain", "reason": "near_target", "report_overdue": True}}}
+        closed_loop = {"report_interval": {"lounge": {"typical": 298, "slow": 298, "intervals": [298] * 6, "last": 900}}}
+        zone = _build_zone_states(control, closed_loop, DEFAULT_POLICY, 1700.0, None)[0]
+        self.assertEqual((zone["report_interval_s"], zone["report_overdue"], zone["report_age_s"]), (298, True, 800.0))
+        self.assertIsNone(_build_zone_states(control, {}, DEFAULT_POLICY, 1700.0, None)[0]["report_interval_s"])
+
     def test_learned_coast_is_shown_on_the_actuator(self):
         from dashboard.collector import DEFAULT_POLICY, _build_actuators
 
@@ -248,6 +258,37 @@ class DashboardCollectorTests(unittest.TestCase):
             self.assertEqual(snap["next_command"]["stage"], "queued_transaction")
             self.assertEqual(snap["next_command"]["action"]["purpose"], "initial_safety_easing")
             self.assertEqual(snap["next_command"]["action"]["to_value"], 24)
+
+    def test_queued_stronger_initial_waits_for_an_overdue_zone_report(self):
+        for overdue in (False, True):
+            with self.subTest(overdue=overdue), TemporaryDirectory() as tmp:
+                paths = self._empty_paths(Path(tmp))
+                paths.pilot_data_dir.mkdir(parents=True)
+                now = 1_764_300_000.0
+                rooms = {"bedroom": ["heat", 22, "auto"], "living": ["heat", 23, "auto"], "study": ["heat", 23, "auto"]}
+                (paths.pilot_data_dir / "live-permit.json").write_text(
+                    json.dumps({"enabled": True, "start": int(now - 3600), "end": None, "rooms": rooms}), encoding="utf-8")
+                (paths.pilot_data_dir / f"continuous-{int(now - 3600)}.json").write_text(json.dumps({
+                    "start": int(now - 3600), "baselines": rooms, "holds": {}, "manual_holds": {}, "parked": {}, "commands": [],
+                    "transitions": {"bedroom": {"id": now - 10, "mode": "heat", "ready_at": now - 4, "members": {
+                        "bedroom": {"phase": "initial", "target": 24.0, "initial": 24, "control": {"zone": "sleep"}}}}},
+                    "closed_loop": {},
+                }), encoding="utf-8")
+                (paths.pilot_data_dir / "status.json").write_text(json.dumps({
+                    "at": "2026-11-28T06:00:00+00:00",
+                    "status": "持续实机控制运行中",
+                    "rooms": {"bedroom": {"room_c": 23.2, "target_c": 24.0, "mode_reported": "heat", "setpoint_reported": 22,
+                                          "power_w": 300, "ready": True, "power_age_s": 5, "temperature_age_s": 800,
+                                          "zone": "sleep"}},
+                    "control": {"at": now - 2, "topology": "site-1", "need": "heat", "owner": None, "zones": {
+                        "sleep": {"key": "sleep", "measured": 23.2, "target": 24.0, "at": now - 800, "quality": "fresh",
+                                  "intent": "limited", "reason": "report_overdue", "report_overdue": overdue}}},
+                }), encoding="utf-8")
+                forecast = collect_snapshot(paths, now=now)["next_command"]
+                self.assertEqual((forecast["stage"], forecast["action"]["to_value"]), ("queued_transaction", 24))
+                self.assertEqual(forecast["waiting_for_new_report"], overdue)
+                self.assertEqual(any(b["code"] == "report_overdue" for b in forecast["blockers"]), overdue)
+                self.assertEqual(forecast["eta_seconds"] is None, overdue)
 
     def test_inactive_permit_blocks_queued_transaction_forecast_but_keeps_inflight(self):
         with TemporaryDirectory() as tmp:

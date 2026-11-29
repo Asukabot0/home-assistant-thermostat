@@ -88,6 +88,56 @@ class UnifiedCycleTests(unittest.TestCase):
         self.assertEqual(len(self.h.calls),1)
         self.assertEqual(self.trace()["zones"]["sleep"]["intent"],"maintain")
 
+    def learned_intervals(self, zone, typical):
+        return {"report_interval": {zone: {"definition": self.topology["zone_versions"][zone], "last": None,
+                                           "intervals": [typical]*6, "typical": typical, "slow": typical}}}
+
+    def restart(self, typical=None):
+        self.h.journal.unlink(missing_ok=True)
+        self.h.calls.clear()
+        self.h.now = fixture.NOW
+        self.scene()
+        if typical:
+            self.h.update_state(closed_loop=self.learned_intervals("sleep", typical))
+
+    def test_strengthening_waits_for_a_report_half_an_interval_after_the_last_command(self):
+        for typical, stacked in ((None, 2), (600, 1)):
+            with self.subTest(typical=typical):
+                self.restart(typical)
+                self.run_cycle(bed=23.4)
+                self.run_cycle(600, bed=23.4)
+                self.run_cycle(600, bed=23.1)
+                self.assertEqual(self.run_cycle(600, bed=23.25, cache=("living", "study"))["commands"][-1]["value"], 23)
+                self.run_cycle(50, bed=23.2)
+
+                self.run_cycle(600, cache=("bedroom",))
+
+                # A sleep report 50 s after the command cannot show its effect.
+                self.assertEqual(len(self.h.calls), stacked)
+                if typical:
+                    self.assertEqual(self.status(), "observe_local_response")
+                    self.run_cycle(300, bed=23.2)
+                    self.assertEqual(len(self.h.calls), 2)
+
+    def test_overdue_zone_report_holds_strengthening(self):
+        for typical, purposes in ((None, ["zone_strengthen"]), (200, [])):
+            with self.subTest(typical=typical):
+                self.restart(typical)
+                self.run_cycle(bed=23.4)
+                self.run_cycle(600, bed=23.4)
+                self.run_cycle(600, bed=23.1)
+
+                held = self.run_cycle(600, cache=("bedroom", "living", "study"))
+
+                self.assertEqual([c["purpose"] for c in held["commands"]], purposes)
+                self.assertEqual(self.trace()["zones"]["sleep"]["report_overdue"], bool(typical))
+                if typical:
+                    self.assertEqual(self.status(), "wait_overdue_report")
+
+    def status(self, room="bedroom"):
+        return next(x.kwargs for x in reversed(self.audit.call_args_list)
+                    if x.args == ("cycle",) and "rooms" in x.kwargs)["rooms"][room]["status"]
+
     def test_confirmed_return_aborts_increase_and_light_to_heavy_keeps_duration(self):
         self.scene(bed=("heat",22,22.4,8))
         self.run_cycle(bed=22.4)
@@ -881,6 +931,67 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
         self.assertEqual(self.trace()["owner"],"lounge")
         last=home["commands"][-1]
         self.assertEqual((last["purpose"],last["value"],last["control"]["zone"]),("zone_strengthen",24,"lounge"))
+
+    def learned_interval(self, zone, typical):
+        return {"report_interval":{zone:{"definition":self.topology["zone_versions"][zone],"last":None,
+                                         "intervals":[typical]*6,"typical":typical,"slow":typical}}}
+
+    def test_an_overdue_zone_does_not_hold_the_allocation_from_a_zone_that_can_act(self):
+        # The lounge is further off target, but its reading is overdue.
+        for typical, started in ((None,("living","lounge")),(298,("study","office"))):
+            with self.subTest(typical=typical):
+                self.reset()
+                self.scene(bed=("off",24,24.0,8),lounge=("off",24,25.6,8),study=("off",24,25.0,8))
+                if typical:
+                    self.h.update_state(closed_loop=self.learned_interval("lounge",typical))
+                for seconds in (0,600,600):
+                    self.run_cycle(seconds,bed=24.0,lounge=25.6,study=25.0)
+
+                state=self.run_cycle(800,bed=24.0,study=25.0,cache=("living",))
+
+                self.assertEqual([(a["room"],a["purpose"],a["control"]["zone"]) for a in state["commands"]],
+                                 [(started[0],"energy_start",started[1])])
+                if typical:
+                    self.assertEqual(self.trace()["zones"]["lounge"]["reason"],"report_overdue")
+
+    def test_an_overdue_zone_does_not_make_an_opposing_unit_yield(self):
+        for typical in (None,200):
+            with self.subTest(typical=typical):
+                self.reset()
+                self.scene(bed=("heat",22,23.6,300),lounge=("off",24,24.0,8),study=("off",24,25.2,8))
+                if typical:
+                    self.h.update_state(closed_loop=self.learned_interval("office",typical))
+                for seconds in (0,600,600):
+                    self.run_cycle(seconds)
+
+                state=self.run_cycle(600,cache=("study",))
+
+                purposes=[(a["room"],a["purpose"]) for a in state["commands"]]
+                trace=self.trace()
+                self.assertEqual(("bedroom","handoff_reduce") in purposes,typical is None)
+                self.assertEqual(trace["conflict"],typical is None)
+                self.assertEqual(trace["owner"],"office" if typical is None else "sleep")
+
+    def test_overdue_lounge_report_holds_a_stronger_initial_setting(self):
+        for typical, sent in ((None, True), (298, False)):
+            with self.subTest(typical=typical):
+                self.reset()
+                self.scene(bed=("off",24,24.0,8),lounge=("off",25,24.8,8),study=("off",24,24.0,8))
+                if typical:
+                    self.h.update_state(closed_loop={"report_interval":{"lounge":{
+                        "definition":self.topology["zone_versions"]["lounge"],"last":None,
+                        "intervals":[typical]*6,"typical":typical,"slow":typical}}})
+                started=self.qualify(bed=24.0,lounge=24.8,study=24.0)
+                self.assertEqual([(a["room"],a["purpose"]) for a in started["commands"]],[("living","energy_start")])
+
+                held=self.run_cycle(800,bed=24.0,study=24.0,cache=("living",))
+
+                self.assertEqual(("reversal_initial",24) in [(a["purpose"],a["value"]) for a in held["commands"]],sent)
+                self.assertEqual(self.trace()["zones"]["lounge"]["report_overdue"],not sent)
+                if not sent:
+                    self.assertEqual(self.status("living"),"测点超过常规间隔未上报，暂缓加强初值")
+                    resumed=self.run_cycle(60,bed=24.0,lounge=24.6,study=24.0)
+                    self.assertIn(("reversal_initial",24),[(a["purpose"],a["value"]) for a in resumed["commands"]])
 
     def test_home_start_uses_the_learned_resting_setting(self):
         # The living unit idled above setting minus lounge reading of 2.2℃ and still ran at 1.2℃.

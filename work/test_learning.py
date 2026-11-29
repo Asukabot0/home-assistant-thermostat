@@ -275,5 +275,44 @@ class CoastTests(unittest.TestCase):
         self.assertEqual(local["coast"]["living"]["modes"], {})
 
 
+class ReportIntervalTests(unittest.TestCase):
+    topology = {"zones": {"lounge": {}, "sleep": {}}, "zone_versions": {"lounge": "v1", "sleep": "v1"}}
+
+    def report(self, local, at, *, quality="fresh", version="v1"):
+        topology = dict(self.topology, zone_versions={"lounge": version, "sleep": "v1"})
+        zones = {"lounge": {"at": at, "quality": quality}, "sleep": {"at": None, "quality": "unavailable"}}
+        return zone_control.learn_report_intervals(local, topology, zones)
+
+    def test_intervals_skip_repeats_and_outages_and_restart_for_another_definition(self):
+        local = {}
+        # Lounge reports every 298 s, with a repeat 5 s after one report and a missed report.
+        for at in (0, 298, 303, 596, 894, 894, 1192, 1788, 2086):
+            learned = self.report(local, at)["lounge"]
+        self.assertEqual((learned["intervals"], learned["typical"], learned["slow"]),
+                         ([298, 293, 298, 298, 596, 298], 298, 596))
+        self.assertNotIn("sleep", local["report_interval"])
+        self.report(local, 2400, quality="stale")
+        self.assertEqual(self.report(local, 9000)["lounge"]["intervals"][-1], 298)
+        self.assertEqual(self.report(local, 9298)["lounge"]["intervals"][-1], 298)
+        self.assertEqual(len(self.report(local, 9596)["lounge"]["intervals"]), 8)
+        fresh = self.report(local, 9894, version="v2")["lounge"]
+        self.assertEqual((fresh["intervals"], fresh["typical"], fresh["last"]), ([], None, 9894))
+
+    def test_feedback_lag_and_overdue_follow_the_typical_interval(self):
+        intervals = {"sleep": {"typical": 601, "slow": 899}, "lounge": {"typical": None}}
+        self.assertEqual((zone_control.feedback_lag(intervals, "sleep"), zone_control.feedback_lag(intervals, "lounge"),
+                          zone_control.feedback_lag(intervals, "office")), (300.5, 0, 0))
+        # Office report 22 s after the study unit's 19:13 strengthening on 2026-11-28 (+08).
+        action, zone = {"proxy_at": 0}, {"at": 22}
+        self.assertTrue(zone_control.response_ready(600, zone, action, 600))
+        self.assertFalse(zone_control.response_ready(600, zone, action, 600, 300.5))
+        self.assertTrue(zone_control.response_ready(900, {"at": 622}, action, 600, 300.5))
+        lounge = {"typical": 298}
+        for age, quality, overdue in ((744, "fresh", False), (746, "fresh", True), (900, "stale", False)):
+            with self.subTest(age=age, quality=quality):
+                self.assertEqual(zone_control.report_overdue({"at": 0, "quality": quality}, lounge, age), overdue)
+        self.assertFalse(zone_control.report_overdue({"at": 0, "quality": "fresh"}, None, 5000))
+
+
 if __name__ == "__main__":
     unittest.main()

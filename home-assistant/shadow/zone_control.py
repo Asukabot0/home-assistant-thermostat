@@ -23,6 +23,10 @@ OFFSET_BOUND_EVIDENCE = 2
 OFFSET_MAX_CONTRADICTION = 0.05
 COAST_MIN_SAMPLES = 3
 COAST_ALPHA = 0.2
+REPORT_INTERVAL_HISTORY = 48
+REPORT_INTERVAL_MIN = 6
+REPORT_INTERVAL_RANGE = (60, 3600)
+REPORT_OVERDUE_INTERVALS = 2.5
 
 
 def trend(points, after, now, policy, *, anchored=False):
@@ -732,6 +736,57 @@ def public_coast(memory):
              "at": entry["at"]} for room, track in sorted(memory.items()) for mode, entry in sorted(track.get("modes", {}).items())]
 
 
+def learn_report_intervals(local, topology, zones):
+    """Learn how often each zone's reading is reported, from the report times of its fresh readings.
+
+    Gaps outside REPORT_INTERVAL_RANGE are repeated reports or outages and do not
+    count. The typical interval is the median of the last REPORT_INTERVAL_HISTORY
+    gaps and the slow one their 90th percentile, both known once
+    REPORT_INTERVAL_MIN gaps are. Another zone definition starts over.
+    """
+    memory = local.setdefault("report_interval", {})
+    for key in list(memory):
+        if key not in topology["zones"] or memory[key].get("definition") != topology["zone_versions"][key]:
+            del memory[key]
+    for key, zone in zones.items():
+        at = zone["at"]
+        if zone["quality"] != "fresh" or at is None:
+            continue
+        entry = memory.setdefault(key, {"definition": topology["zone_versions"][key], "last": None, "intervals": []})
+        if entry["last"] is not None and at <= entry["last"]:
+            continue
+        if entry["last"] is not None and REPORT_INTERVAL_RANGE[0] <= at-entry["last"] <= REPORT_INTERVAL_RANGE[1]:
+            entry["intervals"] = [*entry["intervals"], round(at-entry["last"], 1)][-REPORT_INTERVAL_HISTORY:]
+        entry["last"] = at
+        known = sorted(entry["intervals"])
+        enough = len(known) >= REPORT_INTERVAL_MIN
+        entry.update(typical=median(known) if enough else None,
+                     slow=known[min(len(known)-1, int(0.9*len(known)))] if enough else None)
+    return memory
+
+
+def feedback_lag(intervals, key):
+    """How long after a command a zone report must be taken to show its effect: half a typical interval.
+
+    With sensors that report about as often as the feedback wait, the first
+    report after a command can come seconds after it, before the room responds.
+    """
+    typical = (intervals.get(key) or {}).get("typical")
+    return typical/2 if typical else 0
+
+
+def report_overdue(zone, learned, now):
+    """Whether a fresh zone has gone REPORT_OVERDUE_INTERVALS typical intervals without a report."""
+    typical = (learned or {}).get("typical")
+    return bool(typical and zone["quality"] == "fresh" and zone["at"] is not None
+                and now-zone["at"] > REPORT_OVERDUE_INTERVALS*typical)
+
+
+def public_report_intervals(memory):
+    return [{"zone": key, "typical": entry.get("typical"), "slow": entry.get("slow"), "samples": len(entry["intervals"]),
+             "at": entry["last"]} for key, entry in sorted(memory.items())]
+
+
 def reversals(commands, room, since):
     """Acknowledged starts of a unit in the mode opposite to its previous start, after `since`."""
     count, last = 0, None
@@ -811,8 +866,8 @@ def opposing_allowed(room, zone_key, peer, modes, zones, topology, output):
             and units[peer]["influences"].get(zone_key, 0) <= ceiling)
 
 
-def response_ready(now, zone, action, wait):
-    return action is None or (now-action["proxy_at"] >= wait and zone["at"] is not None and zone["at"] > action["proxy_at"])
+def response_ready(now, zone, action, wait, lag=0):
+    return action is None or (now-action["proxy_at"] >= wait and zone["at"] is not None and zone["at"] > action["proxy_at"]+lag)
 
 
 def is_strengthening(action):
@@ -1076,6 +1131,9 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
     response = learn_home_response(local, topology, zones, modes, output, readings, live)
     offsets = learn_setpoint_offset(local, topology, zones, live, readings, now)
     coasts = learn_coast(local, topology, live, readings, state["parked"], actions, now, policy)
+    intervals = learn_report_intervals(local, topology, zones)
+    for key, zone in zones.items():
+        zone["report_overdue"] = report_overdue(zone, intervals.get(key), now)
     feasible = {key: [r for r in sorted(connected) if control_ready.get(r) and key in units[r]["influences"] and key not in uncertain
                        and zones[units[r]["zone"]]["quality"] == "fresh" and not zones[units[r]["zone"]]["paused"]
                        and (units[r]["zone"] == key or allows_assistance(
@@ -1088,17 +1146,23 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                        and not any(x["reason"] != "peer_near_boundary"
                                    for x in peer_risk(r, key, zones[key]["direction"], zones, topology, policy, gated))]
                 for key in demands}
-    contest = len({zones[key]["direction"] for key in demands}) > 1
+    # Equipment cannot strengthen on an overdue reading, so such a zone neither
+    # takes the allocation from zones that can act nor starts a handoff.
+    actionable = {key: [r for r in rooms if not (zones[key]["report_overdue"] or zones[units[r]["zone"]]["report_overdue"])]
+                  for key, rooms in feasible.items()}
+    stale = {key for key in demands if zones[key]["report_overdue"] or feasible[key] and not actionable[key]}
+    electable = [key for key in demands if key not in stale]
+    contest = len({zones[key]["direction"] for key in electable}) > 1
     blocked = {}
     contender = local.get("owner")
     if contest:
-        options, blocked = conflict_options(demands,modes,live,readings,feasible,zones,output,control_ready,topology,
+        options, blocked = conflict_options(electable,modes,live,readings,actionable,zones,output,control_ready,topology,
                                             configurations,state["parked"],now,policy)
-        owner = contest_owner(demands,options,local,actions,zones,now,policy)
+        owner = contest_owner(electable,options,local,actions,zones,now,policy)
         handoff = handoff_step(owner,options.get(owner),zones,modes,live,readings,actions,ready,topology,local,now,policy)
         elected = options[owner][0] if owner is not None else None
     else:
-        owner = next((key for key in demands if feasible[key]),None)
+        owner = next((key for key in electable if feasible[key]),None)
         # Once an off is in the journal its low-power gate remains in force,
         # even when the two-sided intent no longer qualifies for this plan.
         local.pop("handoff",None)
@@ -1113,10 +1177,11 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                  recent_effects=list(local.get("effects", {}).values())[-8:], uncertain_zones=sorted(uncertain),
                  handoff=handoff, conflict=contest, yielding_blocks=blocked, elected=elected, zone_model=model_summary,
                  home_response=public_home_response(response), setpoint_offsets=public_setpoint_offsets(offsets),
-                 coast=public_coast(coasts))
+                 coast=public_coast(coasts), report_intervals=public_report_intervals(intervals))
     for key in demands:
         if key != owner:
             zones[key].update(intent="limited", reason="unconfirmed_influencing_equipment" if key in uncertain else
+                              "report_overdue" if key in stale else
                               blocked.get(key, "conflicting_priority" if feasible[key] else "no_safe_equipment"))
     for room in sorted(connected):
         unit = units[room]
@@ -1150,12 +1215,14 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
         red_risk = any(r["reason"] == "peer_comfort_risk" for r in active_risk) and not own_critical_need
         opposite = {peer for peer, m in modes.items() if peer != room and m not in {"off", "fan_only", need}
                     and not opposing_allowed(room, serve, peer, modes, zones, topology, output)}
-        own_wait = response_ready(now, local_zone, own, policy["feedback_wait_seconds"])
-        up_wait = response_ready(now, zone, last_up, policy["feedback_wait_seconds"])
+        own_wait = response_ready(now, local_zone, own, policy["feedback_wait_seconds"], feedback_lag(intervals, home))
+        up_wait = response_ready(now, zone, last_up, policy["feedback_wait_seconds"], feedback_lag(intervals, serve))
         handoff_wait = (handoff is not None and handoff["phase"] != "serve"
                         or need in ACTIVE and exit_wait(room,need,now,live,readings,state,policy))
+        # Stale readings may still justify less output, never more.
+        overdue = local_zone["report_overdue"] or zone["report_overdue"]
         can_strengthen = (owner == serve and room in feasible.get(serve, ()) and not opposite and own_wait and up_wait
-                          and not handoff_wait and (elected is None or room == elected))
+                          and not overdue and not handoff_wait and (elected is None or room == elected))
         if last_up is not None and not up_wait and owner == serve:
             zone["intent"] = "observe"
         priority = unit.get("priority", 0)
@@ -1204,7 +1271,9 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 candidates.append((3, rank, room, "mode", need, "energy_start"))
                 reasons[room] = "start_beside_unpowered_unit" if idle else "start_for_confirmed_zone_error"
             else:
-                reasons[room] = "wait_opposite_or_observation" if opposite or handoff_wait or not own_wait or not up_wait else "no_admissible_start"
+                reasons[room] = ("wait_overdue_report" if overdue else
+                                 "wait_opposite_or_observation" if opposite or handoff_wait or not own_wait or not up_wait
+                                 else "no_admissible_start")
             continue
         if mode not in ACTIVE or setting is None:
             continue
@@ -1320,6 +1389,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
         reasons[room] = (blocked.get(home,"unmet_conflicting_demand") if contest and owner is None and local_zone["recovery_active"] else
                          "wait_coordinated_exit" if (handoff_wait or opposite) and zone["recovery_active"] else
                          "unmet_conflicting_demand" if contest and any(zones[k]["direction"] == mode for k in demands) else
+                         "wait_overdue_report" if overdue else
                          "observe_local_response" if not own_wait or not up_wait else "hold_effective_setting")
         row = dict(row, operation_since=max(live[room]["adapter"]["last_mode_change"], own["proxy_at"] if own else 0))
         maintain_setting(now, room, mode, setting, local_zone, local, row,

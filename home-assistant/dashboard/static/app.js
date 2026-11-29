@@ -850,7 +850,12 @@
             class: `badge mono ${z.signed_delta_c === null ? "badge-muted" : Math.abs(z.signed_delta_c) <= 0.3 ? "badge-ok" : z.signed_delta_c < 0 ? "badge-cool" : "badge-heat"}`,
             text: `偏差 ${fmtSignedTemp(z.signed_delta_c)}`,
           }),
-          el("span", { class: "temp-meta", text: z.report_age_s !== null ? `上报 ${fmtDur(z.report_age_s)}前` : "无新鲜上报" }),
+          el("span", {
+            class: "temp-meta",
+            text: (z.report_age_s !== null ? `上报 ${fmtDur(z.report_age_s)}前` : "无新鲜上报")
+              + (z.report_interval_s ? ` · 常规每 ${fmtDur(z.report_interval_s)}` : ""),
+          }),
+          z.report_overdue ? el("span", { class: "badge badge-heat", text: "上报逾期" }) : null,
         ])
       );
 
