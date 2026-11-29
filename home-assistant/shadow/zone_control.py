@@ -1428,8 +1428,8 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                   and current_excess >= policy["ideal_band"]-TEMP_EPSILON
                   and (local_prediction is None or direction*local_prediction["delta"] > -policy["minimum_progress_c"]))
         # A separated unit serving its own zone may keep an opposite mode beside the owner's units.
-        tolerated = bool(feasible.get(owner)) and all(
-            opposing_allowed(r, owner, room, modes, zones, topology, assisting) for r in feasible[owner] if r != room)
+        others = [r for r in feasible.get(owner, ()) if r != room]
+        tolerated = bool(others) and all(opposing_allowed(r, owner, room, modes, zones, topology, assisting) for r in others)
         blocks_needed = owner is not None and room_need != mode and not tolerated and not any(
             z["qualified"] and z["direction"] == mode and name in unit["influences"] for name,z in zones.items())
         redundant = (owner is None and priority > 0 and local_zone["intent"] == "maintain" and local_prediction

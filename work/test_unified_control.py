@@ -1276,6 +1276,20 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
         self.assertEqual(self.commands(state),[("living","zone_reduce",25),("living","energy_off","off"),
                                                ("bedroom","energy_start","heat")])
 
+    def test_a_dormant_unit_still_stops_to_reverse_for_its_own_zone(self):
+        # The unit is the only one serving its zone's opposite demand, so nothing else can tolerate its mode.
+        for enabled in (False,True):
+            with self.subTest(enabled=enabled):
+                self.reset()
+                if enabled:
+                    self.enable_opposite_operation()
+                self.scene(bed=("cool",26,23.6,8),lounge=("off",24,24.0,8),study=("off",24,24.0,8))
+                self.h.live["bedroom"]["adapter"]["last_mode_change"]=self.h.now-600
+                state=self.qualify(bed=23.6,lounge=24.0,study=24.0)
+                self.assertEqual(self.trace()["owner"],"sleep")
+                self.assertEqual(self.commands(state),[("bedroom","energy_off","off")])
+                self.assertEqual(self.status("bedroom"),"exit_dormant_opposition")
+
     def test_an_opposing_peer_serves_its_own_zone_and_does_not_ask_for_the_opposite(self):
         from zone_control import opposing_allowed
         disabled=self.topology
