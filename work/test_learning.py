@@ -204,6 +204,13 @@ class CoastTests(unittest.TestCase):
                     learned = local["coast"]["living"]["modes"]["cool"]
                     self.assertEqual((learned["coast"], learned["samples"], learned["at"]), (0.3, 1, 110))
                     self.assertEqual(local["coast"]["living"]["counted"], 110)
+                    # Switched off later, the same run is not counted again.
+                    stop = {"living": {"off_at": 1250, "mode": "cool"}}
+                    for now in (1300, 1400, 2400):
+                        self.cycle(local, now, parked=stop, points=lounge, actions=[command])
+                    self.assertEqual((local["coast"]["living"]["modes"]["cool"]["samples"], local["coast"]["living"]["off_at"]),
+                                     (1, 1250))
+                    self.assertNotIn("pending", local["coast"]["living"])
                 else:
                     # The unit's own thermostat stopped after a strengthening, not the controller.
                     self.assertEqual(local["coast"]["living"]["modes"], {})

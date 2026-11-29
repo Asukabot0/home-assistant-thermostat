@@ -681,8 +681,11 @@ def learn_coast(local, topology, live, readings, parked, actions, now, policy=PO
             if start not in counted or start == stop["off_at"]:
                 track["pending"] = {"off_at": stop["off_at"], "from": start, "mode": stop["mode"], "definition": definition,
                                     "running": lag is not None and -POWER_REPORT_GAP_SECONDS <= lag <= COAST_EASED_SECONDS}
-            else:
+            elif pending:
                 pending["off_at"] = stop["off_at"]
+            else:
+                # The run was already counted while the unit kept its mode.
+                track["off_at"] = stop["off_at"]
         elif run is not None and adapter.get("mode") == run[0] and not pending and run[2] not in counted:
             last = (shadow.get("power_evidence") or {}).get("last_report")
             watts = numeric(adapter.get("power"))
