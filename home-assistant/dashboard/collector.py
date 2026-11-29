@@ -310,7 +310,8 @@ def _resting_setting(room: str, mode: str, target: float | None, closed_loop: di
         return target + offset
     if bound is not None:
         edge = target + bound
-        return float(floor(edge) + 1 if mode == "cool" else ceil(edge) - 1)
+        setting = float(floor(edge) + 1 if mode == "cool" else ceil(edge) - 1)
+        return setting if (setting > target if mode == "cool" else setting < target) else None
     return None
 
 

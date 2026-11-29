@@ -178,7 +178,8 @@ class DashboardCollectorTests(unittest.TestCase):
         closed_loop = {"setpoint_offset": {"living": {"modes": {
             "cool": {"offset": 1.65, "low": 1.3, "high": 2.0, "bound": 1.3},
             "heat": {"offset": None, "low": None, "high": None, "bound": None}}},
-            "study": {"modes": {"cool": {"offset": None, "bound": 0.3}}}}}
+            "study": {"modes": {"cool": {"offset": None, "bound": 0.3}}},
+            "bedroom": {"modes": {"cool": {"offset": None, "bound": -1.1}}}}}
         zone = {"target": 24, "source_version": "v"}
         self.assertEqual(_learned_initial("living", "cool", zone, closed_loop, [22, 26], DEFAULT_POLICY), 26)
         self.assertEqual(_learned_initial("study", "cool", zone, closed_loop, [22, 26], DEFAULT_POLICY), 25)

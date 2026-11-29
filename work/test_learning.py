@@ -85,7 +85,11 @@ class SetpointOffsetTests(unittest.TestCase):
         self.assertAlmostEqual(resting({"offset": 1.65, "bound": 0.3}), 25.65)
         self.assertEqual(resting({"offset": None, "bound": 0.3}), 25)
         self.assertEqual(resting({"offset": None, "bound": 0.0}), 25)
-        self.assertEqual(resting({"offset": None, "bound": 1.0}, "heat", 22), 22)
+        self.assertEqual(resting({"offset": None, "bound": -0.5}, "heat", 22), 21)
+        # Running while the room was far off target says nothing that would allow a stronger setting.
+        self.assertIsNone(resting({"offset": None, "bound": -1.1}))
+        self.assertIsNone(resting({"offset": None, "bound": 1.0}, "heat", 22))
+        self.assertIsNone(resting({"offset": None, "bound": 1.1}, "heat", 24))
         self.assertIsNone(resting({"offset": None, "bound": None}))
         self.assertIsNone(resting({"offset": 1.0, "bound": 0.5}, target=None))
         self.assertIsNone(zone_control.resting_setting("living", "cool", {"target": 24}, {}))

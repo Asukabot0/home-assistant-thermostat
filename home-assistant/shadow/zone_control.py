@@ -474,7 +474,8 @@ def resting_setting(room, mode, zone, local):
 
     With agreeing running and idle evidence this is the target plus the learned
     offset. With running evidence alone it is the first whole setting beyond
-    the one at which the unit was still seen running, so it is at least that weak.
+    the one at which the unit was still seen running, so it is at least that
+    weak; that only says something when it is weaker than the target.
     """
     entry = ((local.get("setpoint_offset") or {}).get(room) or {}).get("modes", {}).get(mode)
     if not entry or zone["target"] is None:
@@ -483,7 +484,8 @@ def resting_setting(room, mode, zone, local):
         return zone["target"]+entry["offset"]
     if entry.get("bound") is not None:
         edge = zone["target"]+entry["bound"]
-        return floor(edge)+1 if mode == "cool" else ceil(edge)-1
+        setting = floor(edge)+1 if mode == "cool" else ceil(edge)-1
+        return setting if DIRECTION[mode]*(zone["target"]-setting) > 0 else None
     return None
 
 
