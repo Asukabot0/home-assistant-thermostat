@@ -532,9 +532,19 @@ def learned_initial(room, mode, zone, state, limits, policy=POLICY):
     learned = state.get("maintenance", {}).get(room, {}).get(mode)
     resting = resting_setting(room, mode, zone, state)
     chosen = round(zone["target"] if resting is None else resting)
+    if resting is None and fast_unit(state, room, mode, policy):
+        # Started at the target, a unit that moves its zone fast runs at full output into an overshoot.
+        chosen -= DIRECTION[mode]*policy.get("fast_unit_initial_offset_c", 0)
     if learned and learned["source_version"] == zone["source_version"] and learned["target"] == zone["target"]:
         chosen = max(chosen-policy["ordinary_step"], min(chosen+policy["ordinary_step"], learned["setpoint"]))
     return max(bounds[0], min(bounds[1], chosen))
+
+
+def fast_unit(local, room, mode, policy=POLICY):
+    """Whether the learned home response of a unit reaches `fast_unit_rate_c` over the forecast window."""
+    entry = ((local.get("home_response") or {}).get(room) or {}).get(mode)
+    return bool(entry and entry["samples"] >= HOME_RESPONSE_MIN_SAMPLES
+                and entry["rate"] >= policy.get("fast_unit_rate_c", float("inf")))
 
 
 def assistance_initial(mode, home_zone, limits, policy=POLICY, resting=None):
@@ -743,6 +753,12 @@ def running_coast(local, room, mode, now):
     return coast_margin(local, room, mode)
 
 
+def last_running_report(local, room, mode):
+    """When the unit last reported running power in `mode`, from the run its coast tracking follows."""
+    run = ((local.get("coast") or {}).get(room) or {}).get("run")
+    return run[2] if run and run[0] == mode else None
+
+
 def public_coast(memory):
     return [{"unit": room, "mode": mode, "coast": entry["coast"], "spread": entry["spread"], "samples": entry["samples"],
              "at": entry["at"]} for room, track in sorted(memory.items()) for mode, entry in sorted(track.get("modes", {}).items())]
@@ -897,6 +913,14 @@ def response_ready(now, zone, action, wait, lag=0):
 def is_strengthening(action):
     return (action["value"] in ACTIVE if action["kind"] == "mode" else
             increases_output(action["before"][0], action["before"][1], action["value"]))
+
+
+def last_request(actions, room):
+    """When the unit was last asked for more output, unless a reduction followed; initial settings do not count."""
+    for action in reversed(actions):
+        if action["room"] == room and action["purpose"] not in {"reversal_initial", "initial_safety_easing"}:
+            return action["proxy_at"] if is_strengthening(action) else None
+    return None
 
 
 def strengthened_last(actions):
@@ -1325,13 +1349,19 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
         eased = own is not None and own["kind"] == "temperature" and not is_strengthening(own)
         weakest = bounds[1] if mode == "cool" else bounds[0]
 
-        def stop_or_ease(reason):
+        holding = bool(policy.get("ease_hold", 0)) and home == serve
+
+        def stop_or_ease(reason, *, hold=False):
             # While the minimum run time blocks a stop, the weakest soft-limit
-            # setting is the only way to end active output immediately.
-            if (now-live[room]["adapter"]["last_mode_change"] < policy["min_run_seconds"]
-                    and setting != weakest and not increases_output(mode, setting, weakest)):
-                candidates.append((0, rank, room, "temperature", weakest, "min_run_easing"))
-                reasons[room] = "ease_within_minimum_runtime"
+            # setting is the only way to end active output immediately. A held
+            # run eases the same way and then rests on the unit's own thermostat,
+            # which resumes at low output, until the zone passes the ideal band.
+            within = now-live[room]["adapter"]["last_mode_change"] < policy["min_run_seconds"]
+            if (within or hold) and setting != weakest and not increases_output(mode, setting, weakest):
+                candidates.append((0, rank, room, "temperature", weakest, "min_run_easing" if within else "hold_easing"))
+                reasons[room] = "ease_within_minimum_runtime" if within else "ease_and_hold"
+            elif hold and current_excess <= policy["ideal_band"]+TEMP_EPSILON:
+                reasons[room] = "hold_at_weakest_setting"
             else:
                 candidates.append((0, rank, room, "mode", "off", "energy_off"))
                 reasons[room] = reason
@@ -1345,6 +1375,12 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 candidates.append((0, rank, room, "mode", "off", "energy_off"))
                 reasons[room] = "exit_eased_dormant_overrun"
                 continue
+        idle_since = max(live[room]["adapter"]["last_mode_change"], last_running_report(local, room, mode) or 0)
+        if (holding and setting == weakest and not output[room] and not (local_zone["qualified"] and local_zone["direction"] == mode)
+                and now-idle_since >= policy.get("ease_hold_idle_seconds", 3600)):
+            candidates.append((0, rank, room, "mode", "off", "energy_off"))
+            reasons[room] = "exit_idle_hold"
+            continue
         local_prediction = local_zone["response_trend"]
         # The zone keeps moving after this unit stops, so a stop is judged on where it would come to rest.
         expected = expected_excess(local_zone, direction)+running_coast(local, room, mode, now)
@@ -1407,7 +1443,8 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
             elif output[room] and ((eased or proposed is None) and stop or overrun):
                 # One setpoint step at a time cannot stop a projected overrun past the ideal band.
                 stop_or_ease("exit_after_assistance_ended" if assistance_orphaned else
-                             "exit_contrary_or_risky_output" if stop else "exit_projected_overrun")
+                             "exit_contrary_or_risky_output" if stop else "exit_projected_overrun",
+                             hold=holding and helped is None and not (blocks_needed or red_risk or redundant))
             elif output[room] and proposed is not None:
                 candidates.append((1, rank, room, "temperature", proposed, "zone_reduce"))
                 reasons[room] = ("high_power_overrun" if direct else
@@ -1417,7 +1454,11 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
             else:
                 reasons[room] = "wait_verified_output_or_off_proof"
             continue
-        if mode == room_need and can_strengthen:
+        asked, ran = last_request(actions, room), last_running_report(local, room, mode)
+        # A unit asked for more output that has not drawn running power since gets time to start before more is asked.
+        awaiting = (asked is not None and (ran is None or ran < asked)
+                    and now-asked < policy.get("output_wait_seconds", 0))
+        if mode == room_need and can_strengthen and not awaiting:
             magnitude = policy["ordinary_step"]
             pred = zone["trend"]
             if (not risks and home == serve and abs(zone["error"]) >= policy["large_deviation"] and pred
@@ -1428,7 +1469,8 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 candidates.append((4, rank, room, "temperature", proposed, "zone_strengthen"))
                 reasons[room] = "bounded_zone_correction"
                 continue
-        reasons[room] = (blocked.get(home,"unmet_conflicting_demand") if contest and owner is None and local_zone["recovery_active"] else
+        reasons[room] = ("wait_output_after_command" if mode == room_need and can_strengthen and awaiting else
+                         blocked.get(home,"unmet_conflicting_demand") if contest and owner is None and local_zone["recovery_active"] else
                          "wait_coordinated_exit" if (handoff_wait or opposite) and zone["recovery_active"] else
                          "unmet_conflicting_demand" if contest and any(zones[k]["direction"] == mode for k in demands) else
                          "wait_overdue_report" if overdue else
