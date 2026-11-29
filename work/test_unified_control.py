@@ -682,7 +682,7 @@ class UnifiedCycleTests(unittest.TestCase):
         targets, memory = [24, None, 24], {}
         self.assertEqual(season(fresh(23.9, -30), targets, memory, 0),
                          ({"mode": None, "temperature_c": 23.9, "target": 24, "at": -30}, {}))
-        self.assertEqual(season(fresh(24, 50), targets, memory, 60)[1], {"heat": 1.5})
+        self.assertEqual(season(fresh(24, 50), targets, memory, 60)[1], {"heat": 0.8})
         self.assertEqual(season(fresh(22, 100), targets, memory, 120)[0]["mode"], "cool")
         self.assertEqual(season({"outdoor": {"value": 30, "quality": "stale", "at": 100}}, targets, memory, 3000)[0]["mode"], "cool")
         self.assertEqual(season(fresh(30, 200), [None], memory, 3000)[0]["mode"], "cool")
@@ -690,12 +690,28 @@ class UnifiedCycleTests(unittest.TestCase):
         self.assertEqual(season({}, targets, memory, 100+21601)[0], {"mode": None})
         season(fresh(26, 30000), targets, memory, 30000)
         self.assertEqual(season(fresh(21.9, 30060), targets, memory, 30060)[0]["mode"], None)
-        self.assertEqual(season(fresh(14, 30120), targets, memory, 30120)[1], {"cool": 1.5})
+        self.assertEqual(season(fresh(14, 30120), targets, memory, 30120)[1], {"cool": 0.8})
         self.assertEqual(season(fresh(18, 30180), targets, memory, 30180)[0]["mode"], "heat")
         self.assertEqual(season(fresh(18.1, 30240), targets, memory, 30240)[0]["mode"], None)
         self.assertEqual(season(fresh(17, 30300), [26], memory, 30300)[0]["mode"], None)
         season({}, targets, memory, 30360)
         self.assertEqual(memory["season"], {"mode": None})
+
+    def test_season_follows_the_coolest_fresh_environment_point(self):
+        # 2026-11-29 11:49 (+08): a warm environment point read 27.5℃ while the outdoor reference read 20.7℃;
+        # their median of 24.1℃ started cooling weather and hid the bedroom's heating demand until 17:48.
+        from zone_control import outdoor_estimate, season
+        points = {"warm": {"value": 27.5, "quality": "fresh", "at": 100},
+                  "outdoor": {"value": 20.7, "quality": "fresh", "at": 50},
+                  "old": {"value": 12.0, "quality": "stale", "at": -9000}}
+        self.assertEqual(outdoor_estimate(points), 20.7)
+        memory = {}
+        self.assertEqual(season(points, [24, 24, 24], memory, 120),
+                         ({"mode": None, "temperature_c": 20.7, "target": 24, "at": 100}, {}))
+        legacy = dict(pilot.POLICY, season_environment_median=1)
+        self.assertEqual(outdoor_estimate(points, legacy), 24.1)
+        self.assertEqual(season(points, [24, 24, 24], {}, 120, legacy)[0]["mode"], "cool")
+        self.assertIsNone(outdoor_estimate({"old": points["old"]}))
 
     def test_off_season_band_still_allows_real_demand_and_settles_running_recovery(self):
         from zone_control import track

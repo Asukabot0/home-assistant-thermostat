@@ -217,7 +217,19 @@ def setting_effect(actions, now, observations, topology, state, policy, readings
 
 SEASON_DEFAULTS = {"cooling_weather_enter_delta_c": 0, "cooling_weather_exit_delta_c": -2,
                    "heating_weather_enter_delta_c": -10, "heating_weather_exit_delta_c": -6,
-                   "off_season_band_c": 1.5, "season_memory_seconds": 21600}
+                   "off_season_band_c": 0.8, "season_memory_seconds": 21600}
+
+
+def outdoor_estimate(environment, policy=POLICY):
+    """The coolest fresh environment reading, or their median with `season_environment_median` set.
+
+    Sun and building heat push an environment reading up, never down, so the
+    coolest fresh point is the least biased estimate of the outdoor temperature.
+    """
+    fresh = [row["value"] for row in environment.values() if row["quality"] == "fresh"]
+    if not fresh:
+        return None
+    return median(fresh) if policy.get("season_environment_median", 0) else min(fresh)
 
 
 def season(environment, targets, state, now, policy=POLICY):
@@ -227,7 +239,7 @@ def season(environment, targets, state, now, policy=POLICY):
     fresh = [row for row in environment.values() if row["quality"] == "fresh"]
     known = [target for target in targets if target is not None]
     if fresh and known:
-        outdoor, reference = median(row["value"] for row in fresh), median(known)
+        outdoor, reference = outdoor_estimate(environment, policy), median(known)
         gap = outdoor-reference
         mode = memory["mode"]
         if (mode == "cool" and gap < limits["cooling_weather_exit_delta_c"]
@@ -910,8 +922,7 @@ def assistance_run(room, home, mode, setting, actions):
 def allocation_scope(room, zone, zones, environment, topology):
     return {"unit": room, "zone": zone, "target": zones[zone]["target"], "source_version": zones[zone]["source_version"],
             "definition": topology["action_versions"][room], "learning_version": topology["learning_versions"][room],
-            "at": zones[zone]["at"], "before_c": zones[zone]["measured"],
-            "weather_c": next((v["value"] for v in environment.values() if v["quality"] == "fresh"), None)}
+            "at": zones[zone]["at"], "before_c": zones[zone]["measured"], "weather_c": outdoor_estimate(environment)}
 
 
 def maintain_setting(now, room, mode, setting, zone, local, readings, other_output, policy, learning_version):
@@ -933,7 +944,7 @@ def maintain_setting(now, room, mode, setting, zone, local, readings, other_outp
 
 
 def comparison_rank(options, zone, mode, environment, local, policy):
-    outdoor = next((v["value"] for v in environment.values() if v["quality"] == "fresh"), None)
+    outdoor = outdoor_estimate(environment, policy)
     scores = {}
     for room in options:
         samples = [e for e in local.get("effects", {}).values() if e["unit"] == room and e["mode"] == mode and e["useful"]
