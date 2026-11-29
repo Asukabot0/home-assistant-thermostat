@@ -59,6 +59,11 @@ class UnifiedCycleTests(unittest.TestCase):
         return next(x.kwargs["assessment"] for x in reversed(self.audit.call_args_list)
                     if x.args==("cycle",) and "assessment" in x.kwargs)
 
+    def learned_response(self, room, mode, rate, samples=3):
+        zone = self.topology["actuators"][room]["zone"]
+        return {room: {mode: {"definition": self.topology["zone_versions"][zone], "rate": rate,
+                              "samples": samples, "at": 0}}}
+
     def test_one_sided_recovery_keeps_previously_effective_setting_near_target(self):
         self.scene()
         self.run_cycle(bed=23.4)
@@ -206,7 +211,8 @@ class UnifiedCycleTests(unittest.TestCase):
                 bedroom = self.h.live["bedroom"]
                 signature = bedroom["signature"]
                 bedroom["signature"] = (*signature[:4], 23, *signature[5:])
-                self.h.update_state(manual_holds={"living": "fixture", "study": "fixture"})
+                self.h.update_state(manual_holds={"living": "fixture", "study": "fixture"},
+                                    closed_loop={"home_response": self.learned_response("bedroom", "cool", 0.1)})
 
                 started = self.qualify()
                 self.assertEqual([(a["room"], a["value"], a["purpose"]) for a in started["commands"]],
@@ -348,20 +354,30 @@ class UnifiedCycleTests(unittest.TestCase):
         self.assertFalse(strengthened_last([initial]))
 
     def test_first_sparse_report_after_strengthening_can_ease_a_projected_overshoot(self):
-        self.scene(bed=("cool", 23, 24.6, 538))
-        self.run_cycle()
-        self.assertEqual(self.h.calls, [])
-        self.h.update_state(commands=[{
-            "room": "bedroom", "kind": "temperature", "value": 23, "before": ["cool", 24, "auto"],
-            "sent_at": self.h.now+30, "proxy_at": self.h.now+30, "purpose": "zone_strengthen",
-            "status": "proxy_echo", "followup": {}, "control": {"zone": "sleep", "definition": "fixture"}}])
+        # Without the latest pair the first case would hold: the anchored response alone projects 0.3℃.
+        for measured, response, expected, status in (
+                (24.1, -0.5, ("zone_reduce", 24), "reduce_projected_or_neighbor_overrun"),
+                (24.0, -0.6, ("energy_off", "off"), "exit_projected_overrun")):
+            with self.subTest(measured=measured):
+                self.h.journal.unlink(missing_ok=True)
+                self.h.calls.clear()
+                self.h.now = fixture.NOW
+                self.scene(bed=("cool", 23, 24.6, 538))
+                self.run_cycle()
+                self.assertEqual(self.h.calls, [])
+                self.h.update_state(commands=[{
+                    "room": "bedroom", "kind": "temperature", "value": 23, "before": ["cool", 24, "auto"],
+                    "sent_at": self.h.now+30, "proxy_at": self.h.now+30, "purpose": "zone_strengthen",
+                    "status": "proxy_echo", "followup": {}, "control": {"zone": "sleep", "definition": "fixture"}}])
 
-        eased = self.run_cycle(630, bed=24.0)
+                eased = self.run_cycle(630, bed=measured)
 
-        sleep = self.trace()["zones"]["sleep"]
-        self.assertIsNone(sleep["trend"])
-        self.assertAlmostEqual(sleep["response_trend"]["delta"], -0.6)
-        self.assertEqual((eased["commands"][-1]["purpose"], eased["commands"][-1]["value"]), ("zone_reduce", 24))
+                sleep = self.trace()["zones"]["sleep"]
+                self.assertIsNone(sleep["trend"])
+                self.assertAlmostEqual(sleep["response_trend"]["delta"], response, places=2)
+                self.assertEqual((eased["commands"][-1]["purpose"], eased["commands"][-1]["value"]), expected)
+                last = next(x.kwargs for x in reversed(self.audit.call_args_list) if x.args == ("cycle",) and "rooms" in x.kwargs)
+                self.assertEqual(last["rooms"]["bedroom"]["status"], status)
 
     def test_comfort_overrun_at_weakest_setting_still_respects_minimum_runtime(self):
         self.scene(bed=("cool", 26, 23.0, 538))
@@ -715,6 +731,114 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
         return next(x.kwargs["assessment"] for x in reversed(self.audit.call_args_list)
                     if x.args==("cycle",) and "assessment" in x.kwargs)
 
+    def status(self, room):
+        return next(x.kwargs for x in reversed(self.audit.call_args_list)
+                    if x.args==("cycle",) and "rooms" in x.kwargs)["rooms"][room]["status"]
+
+    def reset(self):
+        self.h.journal.unlink(missing_ok=True)
+        self.h.calls.clear()
+        self.h.now=fixture.NOW
+
+    def test_assistance_is_withdrawn_before_it_drives_the_home_zone_past_its_target(self):
+        # 2026-11-29 02:28 (+08): the living unit was strengthened for the office while
+        # the lounge was already falling, then ran on at its own setting into 23.1℃.
+        self.scene(bed=("off",24,24.0,8),lounge=("cool",24,25.0,740),study=("off",24,25.4,8))
+        self.h.update_state(manual_holds={"study":"fixture"})
+        assisted=self.qualify(bed=24.0,lounge=25.0,study=25.4)
+        trace=self.trace()
+        self.assertEqual(trace["owner"],"office")
+        self.assertEqual(trace["feasible"]["office"],["living"])
+        self.assertEqual([(a["room"],a["purpose"],a["value"],a["control"]["zone"]) for a in assisted["commands"]],
+                         [("living","zone_strengthen",23,"office")])
+
+        withdrawn=self.run_cycle(600,bed=24.0,lounge=24.4,study=25.3)
+        trace=self.trace()
+        self.assertTrue(trace["zones"]["lounge"]["qualified"])
+        self.assertAlmostEqual(trace["zones"]["lounge"]["recent_trend"]["delta"],-0.6)
+        self.assertEqual(trace["feasible"]["office"],[])
+        self.assertEqual((withdrawn["commands"][-1]["purpose"],withdrawn["commands"][-1]["value"]),("zone_reduce",24))
+        self.assertEqual(self.status("living"),"reduce_at_assistance_limit")
+
+        stopped=self.run_cycle(300,bed=24.0,lounge=24.0,study=25.3)
+        self.assertEqual((stopped["commands"][-1]["purpose"],stopped["commands"][-1]["value"]),("energy_off","off"))
+        self.assertEqual(self.status("living"),"exit_projected_overrun")
+        self.assertFalse(any(a["room"]=="living" and a["value"]==22 for a in stopped["commands"]))
+
+    def test_stopped_unit_helps_another_zone_only_with_a_learned_home_response(self):
+        # 2026-11-29 01:18 (+08): the living unit started for the office while the lounge needed 0.5℃.
+        for rate, zone in ((None,"lounge"),(0.9,"lounge"),(0.1,"office")):
+            with self.subTest(rate=rate):
+                self.reset()
+                self.scene(bed=("off",24,24.0,8),lounge=("off",24,24.5,8),study=("off",24,25.4,8))
+                learned={"living":{"cool":{"definition":self.topology["zone_versions"]["lounge"],"rate":rate,
+                                           "samples":3,"at":0}}} if rate is not None else {}
+                self.h.update_state(manual_holds={"study":"fixture"},closed_loop={"home_response":learned})
+                started=self.qualify(bed=24.0,lounge=24.5,study=25.4)
+                trace=self.trace()
+                self.assertEqual("living" in trace["feasible"]["office"],zone=="office")
+                self.assertEqual([(a["room"],a["purpose"],a["value"],a["control"]["zone"]) for a in started["commands"]],
+                                 [("living","energy_start","cool",zone)])
+
+    def test_run_started_to_help_follows_the_home_zone_once_the_helped_zone_recovers(self):
+        self.scene(bed=("off",24,24.0,8),lounge=("off",24,24.5,8),study=("off",24,25.4,8))
+        learned={"living":{"cool":{"definition":self.topology["zone_versions"]["lounge"],"rate":0.1,"samples":3,"at":0}}}
+        self.h.update_state(manual_holds={"study":"fixture"},closed_loop={"home_response":learned})
+        started=self.qualify(bed=24.0,lounge=24.5,study=25.4)
+        self.assertEqual([(a["room"],a["purpose"],a["control"]["zone"]) for a in started["commands"]],
+                         [("living","energy_start","office")])
+        self.h.live["living"]["adapter"]["power"]=600
+        initial=self.run_cycle(60,bed=24.0,lounge=24.6,study=25.4)
+        self.assertEqual((initial["commands"][-1]["purpose"],initial["commands"][-1]["value"]),("reversal_initial",25))
+
+        home=self.run_cycle(600,bed=24.0,lounge=25.0,study=24.0)
+
+        # The office no longer needs help while the lounge does: no withdrawal towards the weakest setting.
+        self.assertEqual(self.trace()["owner"],"lounge")
+        last=home["commands"][-1]
+        self.assertEqual((last["purpose"],last["value"],last["control"]["zone"]),("zone_strengthen",24,"lounge"))
+
+    def test_projected_overrun_within_minimum_run_eases_then_stops_when_it_passes(self):
+        self.scene(bed=("off",24,24.0,8),lounge=("cool",24,24.5,740),study=("off",24,24.0,8))
+        self.h.live["living"]["adapter"]["last_mode_change"]=self.h.now-400
+        self.run_cycle(bed=24.0,lounge=24.5,study=24.0)
+        self.assertEqual(self.h.calls,[])
+
+        eased=self.run_cycle(300,lounge=24.1)
+        self.assertEqual((eased["commands"][-1]["purpose"],eased["commands"][-1]["value"]),("min_run_easing",26))
+
+        self.run_cycle(20,cache=("bedroom","living","study"))
+        self.assertEqual(len(self.h.calls),1)
+        stopped=self.run_cycle(200,cache=("bedroom","living","study"))
+        self.assertEqual((stopped["commands"][-1]["purpose"],stopped["commands"][-1]["value"]),("energy_off","off"))
+        self.assertEqual(self.status("living"),"exit_projected_overrun")
+
+    def test_heating_after_cooling_waits_for_post_stop_evidence_instead_of_an_hour(self):
+        # The old guard counted an hour from the start of the cooling run.
+        for stopped_ago, allowed in ((1500, True), (600, False)):
+            with self.subTest(stopped_ago=stopped_ago):
+                self.reset()
+                self.scene(bed=("off",24,24.0,8),lounge=("off",24,23.4,8),study=("off",24,24.0,8))
+                for seconds in (0,600,600):
+                    self.run_cycle(seconds,bed=24.0,lounge=23.4,study=24.0)
+                parked=json.loads(self.h.journal.read_bytes())["parked"]
+                off_at=self.h.now+600-stopped_ago
+                parked["living"]={"off_at":off_at,"mode":"cool","started_at":off_at-1200}
+                self.h.update_state(parked=parked)
+
+                state=self.run_cycle(600,bed=24.0,lounge=23.4,study=24.0)
+
+                trace=self.trace()
+                self.assertTrue(trace["zones"]["lounge"]["qualified"])
+                self.assertLess(self.h.now-off_at+1200,3600)
+                if allowed:
+                    self.assertEqual([(a["room"],a["purpose"],a["value"]) for a in state["commands"]],
+                                     [("living","energy_start","heat")])
+                else:
+                    self.assertEqual(state["commands"],[])
+                    self.assertIn([["living","mode","heat","energy_start"],"等待停机后重新确认的反向需求"],
+                                  trace["rejections"])
+
     def test_bedroom_and_study_are_isolated_from_each_other_while_connected_through_lounge(self):
         # Study needs cooling, bedroom is cool near the opposite boundary, lounge is comfortable.
         # Because sleep and office have no direct link, bedroom neither assists office nor blocks study via peer_risk.
@@ -867,6 +991,105 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
         legacy_session={"start":1,"holds":{"living_study":"fixture"},"manual_holds":{},"isolated_rooms":[]}
         self.assertIsNone(steady_learning.learning_active(legacy_session,"study",virtual,100,lock_group=fallback_groups["study"]))
 
+
+class LearnedResponseAndReversalTests(unittest.TestCase):
+    topology={"actuators":{"living":{"zone":"lounge"}},"zone_versions":{"lounge":"v1"}}
+
+    def learn(self, local, to, delta, *, output=True, since=100, changed=0, version="v1"):
+        from zone_control import learn_home_response
+        topology=dict(self.topology,zone_versions={"lounge":version})
+        zones={"lounge":{"quality":"fresh","recent_trend":{"delta":delta,"from":to-300,"to":to,"reports":2}}}
+        readings={"living":{"power_evidence":{"bands":{"above_low":{"since":0},"high":{"since":since}}}}}
+        live={"living":{"adapter":{"last_mode_change":changed}}}
+        return learn_home_response(local,topology,zones,{"living":"cool"},{"living":output},readings,live)
+
+    def test_home_response_learns_once_per_report_while_the_unit_runs(self):
+        local={}
+        self.assertEqual(self.learn(local,700,-0.8)["living"]["cool"],{"definition":"v1","rate":0.8,"samples":1,"at":700})
+        self.learn(local,700,-0.2)
+        self.assertEqual(local["home_response"]["living"]["cool"]["samples"],1)
+        self.assertEqual(self.learn(local,1000,-0.6)["living"]["cool"]["rate"],0.7)
+        # Fan-only idling has output above the off level but no stretch above the running threshold.
+        for kwargs in ({"output":False},{"since":1100},{"since":None},{"changed":1100}):
+            with self.subTest(**kwargs):
+                self.assertEqual(self.learn(local,1300,-2.0,**kwargs)["living"]["cool"]["samples"],2)
+        self.assertEqual(self.learn(local,1300,-0.3,version="v2")["living"]["cool"],
+                         {"definition":"v2","rate":0.3,"samples":1,"at":1300})
+
+    def test_home_response_from_another_zone_definition_is_discarded_while_stopped(self):
+        from zone_control import home_headroom
+        from house_policy import POLICY
+        local={"home_response":{"living":{"cool":{"definition":"v1","rate":0.1,"samples":5,"at":700},
+                                          "heat":{"definition":"v2","rate":0.2,"samples":4,"at":600}},
+                                "removed_unit":{"cool":{"definition":"v1","rate":0.1,"samples":5,"at":700}}}}
+        learned=self.learn(local,1000,-0.5,output=False,version="v2")
+        self.assertEqual(learned,{"living":{"heat":{"definition":"v2","rate":0.2,"samples":4,"at":600}}})
+        zone={"measured":24.6,"target":24,"response_trend":None,"recent_trend":None}
+        self.assertFalse(home_headroom(zone,"cool",False,learned.get("living"),POLICY))
+        self.assertEqual(self.learn(local,1300,-0.5,output=False,version="v3"),{})
+
+    def test_recent_slope_uses_the_latest_pair_of_five_minute_reports(self):
+        from zone_control import recent_slope
+        from house_policy import POLICY
+        # Lounge reports of 2026-11-29 02:17:30, 02:22:26 and 02:27:24 (+08).
+        points=[[0,24.8],[296,24.9],[594,24.5]]
+        slope=recent_slope(points,640,POLICY)
+        self.assertEqual((slope["from"],slope["to"]),(296,594))
+        self.assertAlmostEqual(slope["delta"],-0.4*600/298)
+        self.assertIsNone(recent_slope([[0,24.8],[200,24.9]],210,POLICY))
+        self.assertIsNone(recent_slope(points,594+POLICY["sparse_report_age_seconds"]+1,POLICY))
+        self.assertIsNone(recent_slope([[0,24.8],[2000,24.5]],2010,POLICY))
+
+    def test_home_headroom_uses_trajectory_when_running_and_learned_response_when_stopped(self):
+        from zone_control import home_headroom
+        from house_policy import POLICY
+        zone={"measured":24.5,"target":24,"response_trend":None,"recent_trend":{"delta":-0.4}}
+        self.assertTrue(home_headroom(zone,"cool",True,None,POLICY))
+        self.assertFalse(home_headroom(dict(zone,recent_trend={"delta":-0.8}),"cool",True,None,POLICY))
+        learned=lambda rate, samples=3: {"cool":{"rate":rate,"samples":samples}}
+        self.assertFalse(home_headroom(zone,"cool",False,None,POLICY))
+        self.assertFalse(home_headroom(zone,"cool",False,learned(0.1,2),POLICY))
+        self.assertTrue(home_headroom(zone,"cool",False,learned(0.3),POLICY))
+        self.assertFalse(home_headroom(zone,"cool",False,learned(0.4),POLICY))
+        self.assertFalse(home_headroom(dict(zone,measured=23.5),"heat",False,learned(0.4),POLICY))
+
+    def test_reversal_needs_post_stop_evidence_that_doubles_with_recent_reversals(self):
+        from zone_control import reversal_wait, reversals
+        from house_policy import POLICY
+        start=lambda value, at, target=24: {"room":"living","status":"proxy_echo","kind":"mode","value":value,
+                                            "proxy_at":at,"target_at_send":target}
+        commands=[start("heat",0),start("cool",1000),start("cool",2000),start("heat",3000),
+                  dict(start("cool",3500),status="unconfirmed"),dict(start("heat",3600),room="study")]
+        self.assertEqual(reversals(commands,"living",0),2)
+        self.assertEqual(reversals(commands,"living",2500),1)
+        trace={"zones":{"lounge":{"qualified":True,"direction":"cool","evidence_from":20000,"target":24,"at":21400}},
+               "action_scopes":{"living":{"zone":"lounge"}}}
+        parked={"off_at":20300,"mode":"heat"}
+        waiting="等待停机后重新确认的反向需求"
+        once=[start("heat",15000),start("cool",16000)]
+        thrice=[start("cool",14000),start("heat",15000),start("cool",16000),start("heat",17000)]
+        retargeted=[start("heat",15000),start("cool",16000),start("heat",19000,target=23)]
+        unknown=[start("heat",15000),start("cool",16000),start("heat",19000,target=None)]
+        for history, now, expected in (([],21499,waiting),([],21500,None),
+                                       (once,22699,"近期已换向 1 次，延长停机后的反向需求确认"),(once,22700,None),
+                                       (thrice,23899,"近期已换向 3 次，延长停机后的反向需求确认"),(thrice,23900,None),
+                                       ([start("heat",1000),start("cool",2000)],21500,None),(retargeted,21500,None),
+                                       (unknown,21500,"近期已换向 2 次，延长停机后的反向需求确认")):
+            with self.subTest(history=len(history),now=now):
+                self.assertEqual(reversal_wait("living","cool",24,parked,now,{"commands":history},trace,self.topology,POLICY),
+                                 expected)
+        # A zone target taken from another source (an entity, or a shared zone) is not a retargeting.
+        shared=dict(trace,zones={"lounge":dict(trace["zones"]["lounge"],target=25)})
+        self.assertEqual(reversal_wait("living","cool",24,parked,22699,{"commands":once},shared,self.topology,POLICY),
+                         "近期已换向 1 次，延长停机后的反向需求确认")
+        self.assertEqual(reversal_wait("living","cool",None,parked,22699,{"commands":once},trace,self.topology,POLICY),
+                         "近期已换向 1 次，延长停机后的反向需求确认")
+        for zone in ({"qualified":False,"direction":"cool","evidence_from":20000,"target":24,"at":21400},
+                     {"qualified":True,"direction":"heat","evidence_from":20000,"target":24,"at":21400},
+                     {"qualified":True,"direction":"cool","evidence_from":20000,"target":24,"at":20200}):
+            with self.subTest(zone=zone):
+                self.assertEqual(reversal_wait("living","cool",24,parked,30000,{"commands":[]},
+                                               dict(trace,zones={"lounge":zone}),self.topology,POLICY),waiting)
 
 
 if __name__=="__main__":

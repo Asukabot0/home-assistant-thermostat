@@ -301,8 +301,9 @@ class ControllerIntegrationTests(unittest.TestCase):
         self.scene(("off", 25, 23.4, 8), ("off", 24, 24.6, 8), ("off", 24, 24.6, 8))
         bedroom = self.h.live["bedroom"]
         bedroom["signature"] = (*bedroom["signature"][:4], 23, *bedroom["signature"][5:])
+        response = {"definition": self.topology["zone_versions"]["sleep"], "rate": 0.1, "samples": 3, "at": 0}
         self.h.update_state(manual_holds={"living": "fixture", "study": "fixture"},
-                            closed_loop={"model": self.learned_state(ready)})
+                            closed_loop={"model": self.learned_state(ready), "home_response": {"bedroom": {"cool": response}}})
         with patch.dict(house_policy.POLICY, {"model_active": active}):
             for seconds in (0, 600, 600, 600):
                 self.h.now += seconds

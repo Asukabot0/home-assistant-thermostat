@@ -136,6 +136,42 @@ class DashboardCollectorTests(unittest.TestCase):
         self.assertEqual(snap_inflight["next_command"]["action"]["to_value"], 23)
         self.assertEqual(snap_inflight["commands"][0]["status"], "accepted")
 
+    def test_parked_reversal_timer_follows_post_stop_evidence_with_backoff(self):
+        from dashboard.collector import DEFAULT_POLICY, _build_actuators
+
+        def start(value, at):
+            return {"room": "living", "status": "proxy_echo", "kind": "mode", "value": value, "proxy_at": at,
+                    "target_at_send": 24}
+
+        journal = {"parked": {"living": {"off_at": 9000, "mode": "cool", "started_at": 8000}},
+                   "commands": [start("heat", 1000), start("cool", 8000)]}
+        rooms = {"living": {"name": "Living room"}}
+        status_rooms = {"living": {"mode_reported": "off", "target_c": 24, "zone_target_c": 25}}
+        topology = {"actuators": {"living": {"zone": "lounge", "lock_group": "living", "influences": {"lounge": 1}}}}
+
+        zoned = _build_actuators(rooms, status_rooms, {}, journal, {}, topology, None, DEFAULT_POLICY, 10000)[0]["parked_info"]
+        self.assertEqual((zoned["reversal_rule"], zoned["recent_reversals"], zoned["reversal_required_s"],
+                          zoned["reversal_elapsed_s"], zoned["reversal_remaining_s"]),
+                         ("post_stop_evidence", 1, 2400, 1000, 1400))
+
+        retargeted = {"living": {"mode_reported": "off", "target_c": 23, "zone_target_c": 25}}
+        asked = _build_actuators(rooms, retargeted, {}, journal, {}, topology, None, DEFAULT_POLICY, 10000)[0]["parked_info"]
+        self.assertEqual((asked["recent_reversals"], asked["reversal_required_s"]), (0, 1200))
+
+        legacy = _build_actuators(rooms, status_rooms, {}, journal, {}, None, None, DEFAULT_POLICY, 10000)[0]["parked_info"]
+        self.assertEqual((legacy["reversal_rule"], legacy["reversal_required_s"], legacy["reversal_remaining_s"]),
+                         ("since_start", 3600, 1600))
+
+    def test_recent_reversals_need_a_known_target_at_send_to_be_exempt(self):
+        from dashboard.collector import _recent_reversals
+
+        def start(value, at, target=24):
+            return {"room": "living", "status": "proxy_echo", "kind": "mode", "value": value, "proxy_at": at,
+                    "target_at_send": target}
+        history = [start("heat", 15000), start("cool", 16000)]
+        self.assertEqual(_recent_reversals(history + [start("heat", 19000, target=None)], "living", 10000, 24), 2)
+        self.assertEqual(_recent_reversals(history + [start("heat", 19000, target=23)], "living", 10000, 24), 0)
+
     def test_queued_transaction_initial_safety_easing_and_reversal_initial(self):
         with TemporaryDirectory() as tmp:
             paths = self._empty_paths(Path(tmp))

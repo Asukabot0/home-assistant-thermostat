@@ -40,6 +40,8 @@ DEFAULT_POLICY: dict[str, Any] = {
     "min_run_seconds": 900,
     "min_off_seconds": 300,
     "reversal_run_seconds": 3600,
+    "reversal_memory_seconds": 10800,
+    "reversal_backoff_max_seconds": 3600,
     "lower_output_observe_seconds": 180,
     "peer_fairness_wait_seconds": 1800,
     "maintain_confirmation_seconds": 1200,
@@ -107,6 +109,7 @@ ACTUATOR_STATUS_LABELS = {
     "wait_opposite_or_observation": "等待反向退出或动作后观察期",
     "no_admissible_start": "当前不满足启机条件或未停机驻留",
     "exit_local_comfort_overrun": "本区超出舒适带，准备保护停机",
+    "exit_projected_overrun": "预计越过理想带，提前停机（最短运行内先退到最弱）",
     "wait_new_local_feedback_after_reduction": "等待上次减载后的新室温反馈",
     "exit_dormant_opposition": "反向设备已证实低耗，准备停机退出",
     "exit_contrary_or_risky_output": "反向或风险输出持续存在，准备停机退出",
@@ -591,6 +594,26 @@ def _zone_display_name(
     return f"{friendly} ({zone_key})" if friendly else zone_key
 
 
+def _recent_reversals(commands: Any, room: str, since: float, target: float | None) -> int:
+    """Reversals counted for the backoff, as in `zone_control.reversal_wait`.
+
+    Acknowledged starts in the mode opposite to the previous start; none count
+    when the unit's own thermostat target changed since its last start.
+    """
+    starts = [action for action in (commands if isinstance(commands, list) else ())
+              if isinstance(action, dict) and action.get("room") == room and action.get("status") == "proxy_echo"
+              and action.get("kind") == "mode" and action.get("value") in ACTIVE_MODES]
+    sent = _num(starts[-1].get("target_at_send")) if starts else None
+    if sent is not None and target is not None and sent != target:
+        return 0
+    count = 0
+    for previous, action in zip(starts, starts[1:]):
+        proxy_at = _num(action.get("proxy_at"))
+        if action["value"] != previous["value"] and proxy_at is not None and proxy_at >= since:
+            count += 1
+    return count
+
+
 def _format_duration_zh(seconds: float | None) -> str:
     if seconds is None:
         return "—"
@@ -938,6 +961,10 @@ def _build_actuators(
 
     min_off_req = float(policy.get("min_off_seconds", 300))
     rev_req = float(policy.get("reversal_run_seconds", 3600))
+    dwell_req = float(policy.get("tracking_dwell_seconds", 1200))
+    rev_memory = float(policy.get("reversal_memory_seconds", 10800))
+    rev_cap = float(policy.get("reversal_backoff_max_seconds", 3600))
+    journal_commands = journal.get("commands")
 
     ordered_rooms = list(rooms_cfg.keys()) or list(status_rooms.keys())
     for extra in status_rooms:
@@ -978,7 +1005,20 @@ def _build_actuators(
             off_at = _num(parked_raw.get("off_at"))
             started_at = _num(parked_raw.get("started_at"))
             off_elapsed = max(0.0, now - off_at) if off_at is not None else 0.0
-            rev_elapsed = max(0.0, now - started_at) if started_at is not None else 0.0
+            recent_reversals = 0
+            if topology is None:
+                # The legacy two-room path still counts a fixed interval from the previous start.
+                rule = "since_start"
+                rev_elapsed = max(0.0, now - started_at) if started_at is not None else 0.0
+                rev_required = rev_req
+            else:
+                # Zone control needs the opposite demand confirmed after the stop; this is its earliest time.
+                rule = "post_stop_evidence"
+                rev_elapsed = off_elapsed
+                recent_reversals = _recent_reversals(journal_commands, room, now - rev_memory,
+                                                     _num(detail.get("target_c")))
+                rev_required = (min(dwell_req * 2 ** recent_reversals, rev_cap)
+                                if parked_raw.get("mode") in ACTIVE_MODES else 0.0)
             parked_info = {
                 "mode": parked_raw.get("mode"),
                 "off_at": off_at,
@@ -987,9 +1027,11 @@ def _build_actuators(
                 "off_elapsed_s": round(off_elapsed, 1),
                 "min_off_required_s": min_off_req,
                 "min_off_remaining_s": round(max(0.0, min_off_req - off_elapsed), 1),
+                "reversal_rule": rule,
+                "recent_reversals": recent_reversals,
                 "reversal_elapsed_s": round(rev_elapsed, 1),
-                "reversal_required_s": rev_req,
-                "reversal_remaining_s": round(max(0.0, rev_req - rev_elapsed), 1),
+                "reversal_required_s": rev_required,
+                "reversal_remaining_s": round(max(0.0, rev_required - rev_elapsed), 1),
             }
         mode = str(detail.get("mode_reported") or "unknown")
         status_code = str(detail.get("status") or "")
@@ -1240,14 +1282,22 @@ def _gate_blockers_for_candidate(
             max_rem = max(max_rem, low_rem)
             has_timer = True
 
-        if parked.get("mode") and parked["mode"] != value:
-            rev_req = float(policy.get("reversal_run_seconds", 3600))
+        if parked.get("mode") and parked["mode"] != value and parked["reversal_required_s"] > 0:
+            rev_req = float(parked["reversal_required_s"])
             rev_rem = float(parked["reversal_remaining_s"])
             rev_el = float(parked["reversal_elapsed_s"])
+            previous = MODE_LABELS.get(parked["mode"], parked["mode"])
+            if parked.get("reversal_rule") == "post_stop_evidence":
+                label = f"冷热换向：停机后反向需求持续确认 ({_format_duration_zh(rev_req)})"
+                detail = (f"{previous}停机 {_format_duration_zh(rev_el)}，反向需求需在停机后持续 {_format_duration_zh(rev_req)}"
+                          + (f"（近期已换向 {parked['recent_reversals']} 次，时间加倍）" if parked.get("recent_reversals") else ""))
+            else:
+                label = f"冷热换向保护 ({_format_duration_zh(rev_req)})"
+                detail = f"距上次 {previous} 启机 {_format_duration_zh(rev_el)} / 需 {_format_duration_zh(rev_req)}"
             blockers.append({
                 "code": "reversal_guard",
-                "label": f"冷热换向保护 ({_format_duration_zh(rev_req)})",
-                "detail": f"距上次 {MODE_LABELS.get(parked['mode'], parked['mode'])} 启机 {_format_duration_zh(rev_el)} / 需 {_format_duration_zh(rev_req)}",
+                "label": label,
+                "detail": detail,
                 "met": rev_rem <= 0,
                 "remaining_s": round(rev_rem, 1),
                 "progress_pct": min(100, int(round(100 * rev_el / rev_req))) if rev_req else 100,
@@ -1848,7 +1898,8 @@ def _infer_next_command(
                     has_timer = True
                     blockers.append({
                         "code": "reversal_run",
-                        "label": "冷热换向保护",
+                        "label": ("冷热换向：停机后反向需求持续确认" if parked.get("reversal_rule") == "post_stop_evidence"
+                                  else "冷热换向保护"),
                         "detail": f"剩余 {_format_duration_zh(rem)}",
                         "met": False,
                         "remaining_s": round(rem, 1),

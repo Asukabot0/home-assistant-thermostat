@@ -180,6 +180,21 @@ class TelemetryTests(unittest.TestCase):
         out=public.audit({"event":"cycle","at":1,"assessment":{"zones":{"area_private":{"trend":None,"response_trend":response}}}})
         self.assertEqual(out["assessment"]["zones"][public.aliases["area_private"]]["response_trend"],response)
 
+    def test_public_projection_keeps_recent_trend(self):
+        topo={"zones":{"area_private":{"primary":"s"}},"sensors":{"s":{"entity":"sensor.private"}}}
+        public=evidence.PublicSchema("a"*64,{},topo)
+        recent={"delta":-0.8,"from":0,"to":300,"reports":2}
+        out=public.audit({"event":"cycle","at":1,"assessment":{"zones":{"area_private":{"recent_trend":recent}}}})
+        self.assertEqual(out["assessment"]["zones"][public.aliases["area_private"]]["recent_trend"],recent)
+
+    def test_public_projection_keeps_learned_home_response(self):
+        public=evidence.PublicSchema("a"*64,{"room_private":{}},{})
+        learned=[{"unit":"room_private","mode":"cool","rate":0.82,"samples":5,"at":300}]
+        out=public.audit({"event":"cycle","at":1,"assessment":{"home_response":learned}})
+        self.assertEqual(out["assessment"]["home_response"],
+                         [{"unit":public.aliases["room_private"],"mode":"cool","rate":0.82,"samples":5,"at":300}])
+        self.assertNotIn(b"room_private",evidence.json_bytes(out))
+
     def test_public_projection_preserves_zone_and_removes_unrelated_fields(self):
         topo={"zones":{"area_private":{"primary":"s"}},"sensors":{"s":{"entity":"sensor.private"}}}
         public=evidence.PublicSchema("a"*64,{},topo)
