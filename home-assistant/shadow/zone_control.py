@@ -603,15 +603,17 @@ def public_home_response(memory):
 def learn_coast(local, topology, live, readings, parked, actions, now, policy=POLICY):
     """Learn how far each unit's own zone keeps moving after the unit stops from running.
 
-    A stop counts when the unit drew running power in that mode within
-    POWER_REPORT_GAP_SECONDS of it. Its coast is how far past the last report
-    before the stop the zone moves until it turns back by `minimum_progress_c`
-    or `sparse_report_age_seconds` pass. The window ends early when the unit
-    restarts or another unit influencing the zone starts or strengthens, and the
-    stop is skipped when such a unit ran during it. Each stop counts once. The
-    mean, and from the second stop the absolute deviation from it, are averaged
-    with weight COAST_ALPHA after the first samples. Entries of units no longer
-    configured, or of another zone definition, are dropped.
+    A stop counts when the unit's last running power report in that mode came
+    within POWER_REPORT_GAP_SECONDS of it. Its coast is how far past the last
+    zone report before the stop the zone moves until it turns back by
+    `minimum_progress_c` or `sparse_report_age_seconds` pass. The window ends
+    early when the unit runs again or another unit influencing the zone starts
+    or strengthens, and the stop is skipped when such a unit ran during it. A
+    stop stays pending until its window ends, also once the unit is no longer
+    parked. Each stop counts once. The mean, and from the second stop the
+    absolute deviation from it, are averaged with weight COAST_ALPHA after the
+    first samples. Entries of units no longer configured, or of another zone
+    definition, are dropped.
     """
     memory = local.setdefault("coast", {})
     for room in list(memory):
@@ -628,27 +630,37 @@ def learn_coast(local, topology, live, readings, parked, actions, now, policy=PO
             continue
         adapter, shadow = live[room]["adapter"], readings.get(room) or {}
         track = memory.setdefault(room, {"modes": {}})
+        stop, run = parked.get(room), track.get("run")
+        if (stop is not None and stop["mode"] in ACTIVE
+                and stop["off_at"] not in (track.get("off_at"), (track.get("pending") or {}).get("off_at"))):
+            track["pending"] = {"off_at": stop["off_at"], "mode": stop["mode"], "running": run is not None
+                                and run[0] == stop["mode"] and abs(stop["off_at"]-run[2]) <= POWER_REPORT_GAP_SECONDS}
+        pending = track.get("pending")
+        if pending is not None and "resumed" not in pending and adapter.get("mode") in ACTIVE:
+            pending["resumed"] = now
         watts = numeric(adapter.get("power"))
         high = ((shadow.get("power_evidence") or {}).get("bands", {}).get("high") or {}).get("threshold")
         if (adapter.get("mode") in ACTIVE and watts is not None and high is not None and watts > high
                 and current_power_evidence(now, live[room], shadow)):
-            run = track.get("run")
-            if run is None or run[0] != adapter["mode"] or now-run[2] > POWER_REPORT_GAP_SECONDS:
-                track["run"] = [adapter["mode"], now, now]
+            report = shadow["power_evidence"]["last_report"]
+            if run is None or run[0] != adapter["mode"] or report-run[2] > POWER_REPORT_GAP_SECONDS:
+                track["run"] = [adapter["mode"], report, report]
             else:
-                run[2] = now
+                run[2] = max(run[2], report)
     window = policy["sparse_report_age_seconds"]
     for room, unit in topology["actuators"].items():
-        track, stop = memory.get(room), parked.get(room)
-        if track is None or stop is None or stop["mode"] not in ACTIVE or stop["off_at"] == track.get("off_at"):
+        track = memory.get(room) or {}
+        pending = track.get("pending")
+        if pending is None:
             continue
-        off, key, direction = stop["off_at"], unit["zone"], DIRECTION[stop["mode"]]
+        off, mode, key = pending["off_at"], pending["mode"], unit["zone"]
+        direction = DIRECTION[mode]
         points = local.get("trackers", {}).get(key, {}).get("points", [])
         reference = next((p for p in reversed(points) if p[0] <= off), None)
         cut = min([a["proxy_at"] for a in actions if a["proxy_at"] > off and (
                    a["kind"] == "mode" and a["value"] in ACTIVE if a["room"] == room
                    else key in topology["actuators"][a["room"]]["influences"] and is_strengthening(a))], default=off+window)
-        end = min(off+window, cut)
+        end = min(off+window, cut, pending.get("resumed", cut))
         after = [value for at, value in points if off < at <= end] if reference else []
         extreme, turned = reference[1] if reference else None, False
         for value in after:
@@ -660,15 +672,14 @@ def learn_coast(local, topology, live, readings, parked, actions, now, policy=PO
         if not turned and now < end:
             continue
         track["off_at"] = off
-        run = track.get("run")
+        del track["pending"]
         disturbed = any(other.get("run") and other["run"][2] >= off and other["run"][1] <= end
                         for peer, other in memory.items() if peer != room and key in topology["actuators"][peer]["influences"])
-        if (run is None or run[0] != stop["mode"] or abs(off-run[2]) > POWER_REPORT_GAP_SECONDS
-                or not after or off-reference[0] > window or disturbed):
+        if not pending["running"] or not after or off-reference[0] > window or disturbed:
             continue
         sample = max(0.0, direction*(extreme-reference[1]))
-        entry = track["modes"].setdefault(stop["mode"], {"definition": topology["zone_versions"][key],
-                                                         "coast": 0.0, "spread": 0.0, "samples": 0, "at": None})
+        entry = track["modes"].setdefault(mode, {"definition": topology["zone_versions"][key],
+                                                 "coast": 0.0, "spread": 0.0, "samples": 0, "at": None})
         if entry["samples"]:
             weight = max(1/entry["samples"], COAST_ALPHA)
             entry["spread"] = round(entry["spread"]+weight*(abs(sample-entry["coast"])-entry["spread"]), 3)

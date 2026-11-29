@@ -116,12 +116,12 @@ class CoastTests(unittest.TestCase):
                               "living": {"zone": "lounge", "influences": {"lounge": 1.0, "sleep": 0.35}}},
                 "zone_versions": {"sleep": "v1", "lounge": "v1"}}
 
-    def cycle(self, local, now, *, modes=None, watts=None, parked=None, points=None, actions=(), version="v1"):
+    def cycle(self, local, now, *, modes=None, watts=None, parked=None, points=None, actions=(), version="v1", report=None):
         modes = {"bedroom": "off", "living": "off", **(modes or {})}
         watts = {"bedroom": 5, "living": 5, **(watts or {})}
         live = {room: {"adapter": {"mode": modes[room], "power": watts[room], "from_power_s": 10},
                        "power_context": ["meter", 1]} for room in modes}
-        readings = {room: {"power_evidence": {"context": ["meter", 1], "last_report": now-10,
+        readings = {room: {"power_evidence": {"context": ["meter", 1], "last_report": now-10 if report is None else report,
                                               "bands": {"high": {"threshold": 176}}}} for room in modes}
         if points is not None:
             local["trackers"] = {zone: {"points": [p for p in series if p[0] <= now]} for zone, series in points.items()}
@@ -174,6 +174,33 @@ class CoastTests(unittest.TestCase):
                 self.assertEqual(local["coast"]["bedroom"]["off_at"], case.get("stop_at", 150))
         self.run_and_stop(local, 3000, [24.0, 23.9], unit="bedroom", zone="sleep", others={"living": 100})
         self.assertEqual(local["coast"]["bedroom"]["modes"]["cool"]["coast"], 0.3)
+
+    def test_restart_within_the_window_still_counts_the_reports_before_it(self):
+        lounge = {"lounge": [[100, 24.2], [400, 24.0], [700, 23.6]]}
+        start = {"room": "living", "kind": "mode", "value": "cool", "proxy_at": 450, "before": ["off", 26, "auto"]}
+        for name, actions in (("by the controller", [start]), ("by hand", [])):
+            with self.subTest(name):
+                local = {}
+                for now in (0, 60, 120):
+                    self.cycle(local, now, modes={"living": "cool"}, watts={"living": 600}, points=lounge)
+                self.cycle(local, 200, parked={"living": {"off_at": 150, "mode": "cool"}}, points=lounge)
+
+                self.cycle(local, 460, modes={"living": "cool"}, points=lounge, actions=actions)
+
+                self.assertEqual(local["coast"]["living"]["modes"]["cool"]["coast"], 0.2)
+                self.assertNotIn("pending", local["coast"]["living"])
+
+    def test_a_reused_running_report_does_not_extend_eligibility(self):
+        lounge = {"lounge": [[100, 24.2], [400, 24.0], [700, 24.2]]}
+        stop = {"living": {"off_at": 200, "mode": "cool"}}
+        for last, counted in ((110, True), (0, False)):
+            with self.subTest(last_running_report=last):
+                local = {}
+                self.cycle(local, 0, modes={"living": "cool"}, watts={"living": 600}, points=lounge, report=0)
+                self.cycle(local, 115, modes={"living": "cool"}, watts={"living": 600}, points=lounge, report=last)
+                self.cycle(local, 200, parked=stop, points=lounge)
+                self.cycle(local, 1300, parked=stop, points=lounge)
+                self.assertEqual("cool" in local["coast"]["living"]["modes"], counted)
 
     def test_mean_and_spread_of_three_stops_give_the_margin(self):
         local = {}
