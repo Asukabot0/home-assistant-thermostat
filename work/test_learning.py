@@ -68,6 +68,16 @@ class SetpointOffsetTests(unittest.TestCase):
         fresh = self.observe(local, 3*86400+20, watts=500, setting=25, version="v2")["cool"]
         self.assertEqual((fresh["definition"], fresh["run"]), ("v2", {"1.0": 1}))
 
+    def test_estimates_fade_while_no_report_qualifies(self):
+        local = {"setpoint_offset": {"living": {"modes": {"cool": {
+            "definition": "v1", "run": {"1.2": 10}, "idle": {"2.2": 10}, "at": 0}}}}}
+        self.assertEqual(self.observe(local, 3600, watts=5)["cool"]["offset"], 1.7)
+
+        cool = self.observe(local, 30*86400, watts=5, mode="off")["cool"]
+
+        self.assertEqual((cool["offset"], cool["bound"], cool["run"]), (None, None, {"1.2": 10}))
+        self.assertIsNone(zone_control.resting_setting("living", "cool", {"target": 24}, local))
+
     def test_resting_setting_from_the_offset_or_beyond_the_running_bound(self):
         def resting(entry, mode="cool", target=24):
             local = {"setpoint_offset": {"living": {"modes": {mode: entry}}}}

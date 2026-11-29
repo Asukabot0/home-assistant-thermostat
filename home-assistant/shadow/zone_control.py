@@ -408,8 +408,10 @@ def learn_setpoint_offset(local, topology, zones, live, readings, now):
     idles once satisfied. Settled power reports above the running threshold, or
     clearly below it while still drawing more than the verified off level, bound
     that offset from either side. Reports are binned by setting minus zone
-    reading, one per power report, and fade with a three-day half-life; entries
-    of units no longer configured or of another zone definition are dropped.
+    reading, one per power report, and fade with a three-day half-life; every
+    estimate is refreshed each cycle, so old evidence also fades while no report
+    qualifies. Entries of units no longer configured or of another zone
+    definition are dropped.
     """
     memory = local.setdefault("setpoint_offset", {})
     for room in list(memory):
@@ -444,14 +446,21 @@ def learn_setpoint_offset(local, topology, zones, live, readings, now):
             continue
         entry = track["modes"].setdefault(mode, {"definition": topology["zone_versions"][unit["zone"]],
                                                  "run": {}, "idle": {}, "at": now})
-        fade = 0.5**((now-entry["at"])/OFFSET_HALF_LIFE_SECONDS)
-        for kind in ("run", "idle"):
-            entry[kind] = {key: round(weight*fade, 4) for key, weight in entry[kind].items() if weight*fade >= 0.01}
+        for kind, weights in faded(entry, now).items():
+            entry[kind] = {key: round(weight, 4) for key, weight in weights.items() if weight >= 0.01}
         key = f"{setting-zone['measured']:.1f}"
         entry[side][key] = round(entry[side].get(key, 0)+1, 4)
         entry["at"] = now
-        entry.update(offset_estimate(entry, mode))
+    for track in memory.values():
+        for mode, entry in track["modes"].items():
+            entry.update(offset_estimate(faded(entry, now), mode))
     return memory
+
+
+def faded(entry, now):
+    """The binned reports of an entry as they weigh at `now`."""
+    fade = 0.5**((now-entry["at"])/OFFSET_HALF_LIFE_SECONDS)
+    return {kind: {key: weight*fade for key, weight in entry[kind].items()} for kind in ("run", "idle")}
 
 
 def public_setpoint_offsets(memory):
