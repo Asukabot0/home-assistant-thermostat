@@ -47,6 +47,8 @@
   "ease_hold_idle_seconds": 3600,
   "tracking_band": 0.3,
   "tracking_dwell_seconds": 1200,
+  "predictive_dwell_seconds": 600,
+  "own_unit_first": 1,
   "tracking_report_span_seconds": 600,
   "tracking_history_seconds": 3600,
   "tracking_gap_seconds": 1200,

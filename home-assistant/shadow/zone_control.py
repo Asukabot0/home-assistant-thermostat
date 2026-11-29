@@ -155,6 +155,12 @@ def track(row, observation, target, estimate, paused, now, policy):
     duration = now-outside[-1] if outside else 0
     enough = (len(outside) >= 2 and duration >= policy["tracking_dwell_seconds"]
               and span >= policy["tracking_report_span_seconds"])
+    if (not enough and estimate is not None and len(outside) >= 2 and span >= policy["tracking_report_span_seconds"]
+            and duration >= policy.get("predictive_dwell_seconds", policy["tracking_dwell_seconds"])):
+        # A zone moving away from its target faster than its trend is uncertain is confirmed before the full dwell.
+        drift = -sign*estimate["delta"]
+        enough = (drift >= max(policy["minimum_progress_c"], estimate["uncertainty"])
+                  and abs(error)+drift >= policy["ideal_band"]-TEMP_EPSILON)
     if episode.get("direction") != mode:
         row.pop("recovery", None)
         episode = {}
@@ -1313,7 +1319,10 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                     reasons[room]="verify_previous_yielding_action"
             continue
         if mode == "off":
-            live_same = [r for r in feasible.get(serve, ()) if modes[r] == room_need and r != room]
+            # A zone's own unit does not wait for a weaker unit that only reaches it partly.
+            live_same = [r for r in feasible.get(serve, ()) if modes[r] == room_need and r != room
+                         and (not policy.get("own_unit_first", 0)
+                              or units[r]["influences"].get(serve, 0) >= unit["influences"].get(serve, 0))]
             idle = {peer for peer in live_same if unpowered(now, peer, room_need, zone, live, readings, actions, policy)}
             if live_same:
                 # A local primary that is responding gets a full measured window.

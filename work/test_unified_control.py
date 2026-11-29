@@ -72,7 +72,12 @@ class UnifiedCycleTests(unittest.TestCase):
         return {room: {mode: {"definition": self.topology["zone_versions"][zone], "rate": rate,
                               "samples": samples, "at": 0}}}
 
+    def full_dwell(self):
+        # These cases time feedback after a start, so the zone qualifies after the full dwell.
+        self.enterContext(patch.dict(pilot.POLICY, predictive_dwell_seconds=pilot.POLICY["tracking_dwell_seconds"]))
+
     def test_one_sided_recovery_keeps_previously_effective_setting_near_target(self):
+        self.full_dwell()
         self.scene()
         self.run_cycle(bed=23.4)
         self.run_cycle(600,bed=23.4)
@@ -101,6 +106,7 @@ class UnifiedCycleTests(unittest.TestCase):
             self.h.update_state(closed_loop=self.learned_intervals("sleep", typical))
 
     def test_strengthening_waits_for_a_report_half_an_interval_after_the_last_command(self):
+        self.full_dwell()
         for typical, stacked in ((None, 2), (600, 1)):
             with self.subTest(typical=typical):
                 self.restart(typical)
@@ -121,6 +127,7 @@ class UnifiedCycleTests(unittest.TestCase):
                     self.assertEqual(len(self.h.calls), 2)
 
     def test_overdue_zone_report_holds_strengthening(self):
+        self.full_dwell()
         for typical, purposes in ((None, ["zone_strengthen"]), (200, [])):
             with self.subTest(typical=typical):
                 self.restart(typical)
@@ -735,6 +742,23 @@ class UnifiedCycleTests(unittest.TestCase):
         self.assertEqual(season(points, [24, 24, 24], {}, 120, legacy)[0]["mode"], "cool")
         self.assertIsNone(outdoor_estimate({"old": points["old"]}))
 
+    def test_a_zone_moving_away_from_its_target_is_confirmed_before_the_full_dwell(self):
+        from zone_control import track
+        row = lambda: {"changed_at": 0, "points": [[0, 24.4], [300, 24.5], [600, 24.6]]}
+        observation = {"value": 24.6, "at": 600, "quality": "fresh"}
+        for delta, uncertainty, dwell, qualified in ((0.2, 0.1, 600, True), (0.2, 0.1, 1200, False),
+                                                     (0.1, 0.1, 600, False), (0.2, 0.25, 600, False),
+                                                     (-0.2, 0.1, 600, False)):
+            with self.subTest(delta=delta, uncertainty=uncertainty, dwell=dwell):
+                estimate = {"delta": delta, "uncertainty": uncertainty, "from": 0, "to": 600, "reports": 3}
+                policy = dict(pilot.POLICY, predictive_dwell_seconds=dwell)
+                result = track(row(), observation, 24, estimate, False, 610, policy)
+                self.assertEqual((result["qualified"], result["direction"]), (qualified, "cool"))
+        # Two reports shorter than the report span never qualify early.
+        short = {"changed_at": 0, "points": [[300, 24.5], [600, 24.6]]}
+        estimate = {"delta": 0.2, "uncertainty": 0.1, "from": 300, "to": 600, "reports": 2}
+        self.assertFalse(track(short, observation, 24, estimate, False, 610, pilot.POLICY)["qualified"])
+
     def test_off_season_band_still_allows_real_demand_and_settles_running_recovery(self):
         from zone_control import track
         policy = dict(pilot.POLICY, tracking_bands={"heat": 1.5})
@@ -1068,6 +1092,21 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
         stopped=self.run_cycle(300,lounge=23.4)
         self.assertEqual((stopped["commands"][-1]["purpose"],stopped["commands"][-1]["value"]),("energy_off","off"))
         self.assertEqual(self.status("living"),"exit_contrary_or_risky_output")
+
+    def test_the_lounge_unit_starts_instead_of_waiting_for_the_study_unit(self):
+        # 2026-11-29 20:13-20:21 (+08): the lounge was 0.7-1.1℃ warm while only the study unit (0.35) cooled it.
+        for first, expected, status in ((1, [("living","energy_start","cool")], "start_for_confirmed_zone_error"),
+                                        (0, [("study","zone_strengthen",23)], "maintain_existing_zone_assignment")):
+            with self.subTest(own_unit_first=first):
+                self.reset()
+                with patch.dict(pilot.POLICY, own_unit_first=first):
+                    self.scene(bed=("off",24,24.0,8),lounge=("off",24,24.9,8),study=("cool",24,24.9,500))
+                    state=self.qualify(bed=24.0,lounge=24.9,study=24.9)
+                trace=self.trace()
+                self.assertEqual(trace["owner"],"lounge")
+                self.assertIn("study",trace["feasible"]["lounge"])
+                self.assertEqual(self.commands(state),expected)
+                self.assertEqual(self.status("living"),status)
 
     def test_a_held_unit_stops_after_an_hour_without_running_power(self):
         for idle, stopped in ((1000, False), (4000, True)):
