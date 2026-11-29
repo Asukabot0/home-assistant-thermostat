@@ -420,14 +420,17 @@ class UnifiedCycleTests(unittest.TestCase):
                 self.assertEqual(last["rooms"]["bedroom"]["status"], status)
 
     def test_learned_coast_turns_a_projected_reduction_into_a_stop(self):
-        # The 24.1℃ case above projects 0.38℃ past the target; a 0.2℃ coast takes it past the ideal band.
-        for coast, expected, status in ((None, ("zone_reduce", 24), "reduce_projected_or_neighbor_overrun"),
-                                        (0.1, ("energy_off", "off"), "exit_projected_overrun")):
-            with self.subTest(coast=coast):
+        # The 24.1℃ case above projects 0.38℃ past the target; a 0.2℃ coast takes it past the ideal band,
+        # but only while the compressor runs.
+        for coast, watts, expected, status in (
+                (None, 538, ("zone_reduce", 24), "reduce_projected_or_neighbor_overrun"),
+                (0.1, 538, ("energy_off", "off"), "exit_projected_overrun"),
+                (0.1, 60, ("zone_reduce", 24), "reduce_projected_or_neighbor_overrun")):
+            with self.subTest(coast=coast, watts=watts):
                 self.h.journal.unlink(missing_ok=True)
                 self.h.calls.clear()
                 self.h.now = fixture.NOW
-                self.scene(bed=("cool", 23, 24.6, 538))
+                self.scene(bed=("cool", 23, 24.6, watts))
                 if coast:
                     self.h.update_state(closed_loop={"coast": {"bedroom": {"modes": {"cool": {
                         "definition": self.topology["zone_versions"]["sleep"], "coast": coast, "spread": coast,

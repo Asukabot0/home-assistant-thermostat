@@ -715,6 +715,18 @@ def reversals(commands, room, since):
         last = action["value"]
     return count
 
+def running_coast(local, room, mode, now):
+    """The coast margin of a unit whose latest running power report in `mode` is current, otherwise none.
+
+    The coast is learned from stops out of running power; a unit already idling
+    at low power has little left to coast.
+    """
+    run = ((local.get("coast") or {}).get(room) or {}).get("run")
+    if not run or run[0] != mode or now-run[2] > POWER_REPORT_GAP_SECONDS:
+        return 0.0
+    return coast_margin(local, room, mode)
+
+
 
 def reversal_wait(room, mode, target, parked, now, state, trace, topology, policy=POLICY):
     """Why a stopped unit may not start in the opposite mode yet, or None.
@@ -1210,7 +1222,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 continue
         local_prediction = local_zone["response_trend"]
         # The zone keeps moving after this unit stops, so a stop is judged on where it would come to rest.
-        expected = expected_excess(local_zone, direction)+coast_margin(local, room, mode)
+        expected = expected_excess(local_zone, direction)+running_coast(local, room, mode, now)
         overrun = expected > policy["ideal_band"]+TEMP_EPSILON
         high_band = power.get("bands", {}).get("high", {})
         direct = (output[room] and high_band.get("seconds", 0) >= configurations[room].get("overshoot_high_power_seconds", 180)
