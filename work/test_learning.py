@@ -31,8 +31,10 @@ class SetpointOffsetTests(unittest.TestCase):
     def test_settled_running_and_fan_idle_reports_are_binned_once_per_power_report(self):
         local = {}
         self.assertEqual(self.observe(local, 1000, watts=500), {})
-        self.assertEqual(self.observe(local, 1300, watts=500, report=1290)["cool"]["run"], {"2.0": 1})
-        self.assertEqual(self.observe(local, 1310, watts=500, report=1290)["cool"]["run"], {"2.0": 1})
+        # A report taken before the setting settled does not count when a later poll reuses it.
+        self.assertEqual(self.observe(local, 1305, watts=500, report=1250), {})
+        self.assertEqual(self.observe(local, 1310, watts=500, report=1300)["cool"]["run"], {"2.0": 1})
+        self.assertEqual(self.observe(local, 1320, watts=500, report=1300)["cool"]["run"], {"2.0": 1})
         for watts, report in ((5, 1350), (150, 1410)):
             with self.subTest(watts=watts):
                 entry = self.observe(local, report+10, watts=watts, report=report)["cool"]
@@ -53,7 +55,15 @@ class SetpointOffsetTests(unittest.TestCase):
         self.assertEqual((living["offset"], living["bound"]), (None, 0.3))
         # Bedroom heating disagreed with itself.
         mixed = estimate({"run": bins({-1.1: 10, 0.4: 10, 1.5: 10}), "idle": bins({-1.0: 5, 0.5: 5, 1.8: 5})}, "heat")
-        self.assertEqual((mixed["offset"], mixed["bound"], mixed["contradiction"]), (None, None, 0.333))
+        self.assertEqual((mixed["offset"], mixed["bound"], mixed["contradiction"]), (None, None, 0.667))
+        # Five of six idle reports disagree; the many running reports must not hide that.
+        lopsided = estimate({"run": bins({0.0: 150}), "idle": bins({-0.5: 5, 2.0: 1})}, "cool")
+        self.assertEqual((lopsided["offset"], lopsided["bound"], lopsided["contradiction"]), (None, None, 0.833))
+        # Study heating on 11-29 (+08): a five-minute burst at 23℃ amid idle reports in the same bin.
+        burst = estimate({"run": bins({-1.4: 4, 0.4: 7, 1.2: 3, 1.8: 5}), "idle": bins({-1.4: 3})}, "heat")
+        self.assertEqual((burst["offset"], burst["bound"], burst["contradiction"]), (None, None, 0.136))
+        merged = estimate({"run": {"-0.0": 3, "0.0": 4}, "idle": {}}, "cool")
+        self.assertEqual((merged["evidence"], merged["bound"]), ([7, 0], 0.0))
         heating = estimate({"run": bins({1.0: 10, 2.0: 10}), "idle": bins({-0.5: 6, 0.0: 6})}, "heat")
         self.assertEqual((heating["offset"], heating["low"], heating["high"], heating["bound"]), (0.5, 0.0, 1.0, 1.0))
         scarce = estimate({"run": bins({1.0: 4}), "idle": bins({2.5: 10})}, "cool")
@@ -64,9 +74,14 @@ class SetpointOffsetTests(unittest.TestCase):
                                      "removed": {"modes": {}}}}
         self.assertEqual(self.observe(local, 3*86400-300, watts=500, setting=25)["cool"]["run"], {"1.0": 8})
         self.assertNotIn("removed", local["setpoint_offset"])
-        self.assertEqual(self.observe(local, 3*86400, watts=500, setting=25)["cool"]["run"], {"1.0": 5})
+        self.assertEqual(self.observe(local, 3*86400, watts=500, setting=25, report=3*86400)["cool"]["run"], {"1.0": 5})
         fresh = self.observe(local, 3*86400+20, watts=500, setting=25, version="v2")["cool"]
         self.assertEqual((fresh["definition"], fresh["run"]), ("v2", {"1.0": 1}))
+
+    def test_a_reading_just_above_the_setting_bins_with_zero(self):
+        local = {}
+        self.observe(local, 1000, watts=500, measured=26.03)
+        self.assertEqual(self.observe(local, 1310, watts=500, measured=26.03, report=1300)["cool"]["run"], {"0.0": 1})
 
     def test_estimates_fade_while_no_report_qualifies(self):
         local = {"setpoint_offset": {"living": {"modes": {"cool": {

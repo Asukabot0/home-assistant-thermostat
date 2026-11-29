@@ -363,42 +363,59 @@ def offset_estimate(entry, mode):
     """Estimate the offset from binned running and idle reports, and how far running evidence alone bounds it.
 
     In cooling a unit runs while setting minus zone reading is below its offset,
-    in heating while it is above. When the bins disagree beyond
-    OFFSET_MAX_CONTRADICTION nothing is used. With enough reports on both sides
-    the cut between the closest disagreeing bins is the offset and those bins
-    bound it. With running reports alone, the bin beyond which at least
-    OFFSET_BOUND_EVIDENCE of them were still seen running bounds it from one side.
+    in heating while it is above. Nothing is used when the best cut misplaces
+    more than OFFSET_MAX_CONTRADICTION of all reports or, with
+    OFFSET_MIN_EVIDENCE idle reports, of either side, so plentiful running
+    reports cannot outweigh the idle ones. With enough idle reports, the cut
+    misplacing the smallest share of either side lies between the closest
+    disagreeing bins, which bound the offset taken there. The bin beyond which
+    at least OFFSET_BOUND_EVIDENCE running reports were still seen bounds the
+    offset from one side.
     """
-    run = {float(key): weight for key, weight in entry["run"].items()}
-    idle = {float(key): weight for key, weight in entry["idle"].items()}
+    run, idle = binned(entry["run"]), binned(entry["idle"])
+    running, idling = sum(run.values()), sum(idle.values())
     result = {"offset": None, "low": None, "high": None, "bound": None,
-              "evidence": [round(sum(run.values()), 2), round(sum(idle.values()), 2)], "contradiction": None}
-    if result["evidence"][0] < OFFSET_MIN_EVIDENCE:
+              "evidence": [round(running, 2), round(idling, 2)], "contradiction": None}
+    if running < OFFSET_MIN_EVIDENCE:
         return result
     values = sorted(run.keys() | idle.keys())
     cuts = [values[0]-0.05, *((a+b)/2 for a, b in zip(values, values[1:])), values[-1]+0.05]
 
-    def errors(cut):
+    def wrong(cut):
         if mode == "cool":
-            return sum(w for x, w in run.items() if x >= cut)+sum(w for x, w in idle.items() if x < cut)
-        return sum(w for x, w in run.items() if x <= cut)+sum(w for x, w in idle.items() if x > cut)
+            return sum(w for x, w in run.items() if x >= cut), sum(w for x, w in idle.items() if x < cut)
+        return sum(w for x, w in run.items() if x <= cut), sum(w for x, w in idle.items() if x > cut)
 
-    scored = [(errors(cut), cut) for cut in cuts]
-    least = min(error for error, _ in scored)
-    result["contradiction"] = round(least/sum(result["evidence"]), 3)
+    misplaced = [(wrong(cut), cut) for cut in cuts]
+    overall = min(r+i for (r, i), _ in misplaced)/(running+idling)
+    sides = ([(max(r/running, i/idling), cut) for (r, i), cut in misplaced]
+             if idling >= OFFSET_MIN_EVIDENCE else [])
+    least = min((share for share, _ in sides), default=0.0)
+    result["contradiction"] = round(max(overall, least), 3)
     if result["contradiction"] > OFFSET_MAX_CONTRADICTION:
         return result
+    if sides:
+        best = [cut for share, cut in sides if share <= least+1e-9]
+        cut = best[len(best)//2]
+        if values[0] < cut < values[-1]:
+            result.update(offset=round(cut, 2), low=max(x for x in values if x < cut),
+                          high=min(x for x in values if x > cut))
     seen = 0
     for x in sorted(run, reverse=mode == "cool"):
         seen += run[x]
         if seen >= OFFSET_BOUND_EVIDENCE:
             result["bound"] = x
             break
-    best = [cut for error, cut in scored if error <= least+1e-9]
-    cut = best[len(best)//2]
-    if result["evidence"][1] >= OFFSET_MIN_EVIDENCE and values[0] < cut < values[-1]:
-        result.update(offset=round(cut, 2), low=max(x for x in values if x < cut), high=min(x for x in values if x > cut))
     return result
+
+
+def binned(side):
+    """Weight per bin of setting minus zone reading; "-0.0" and "0.0" are one bin."""
+    weights = {}
+    for key, weight in side.items():
+        x = float(key)+0.0
+        weights[x] = weights.get(x, 0)+weight
+    return weights
 
 
 def learn_setpoint_offset(local, topology, zones, live, readings, now):
@@ -433,8 +450,9 @@ def learn_setpoint_offset(local, topology, zones, live, readings, now):
             track["setting"] = [mode, setting, now]
         report = adapter.get("power_report_at")
         if (mode not in ACTIVE or setting is None or zone is None or zone["quality"] != "fresh"
-                or now-max(track["setting"][2], adapter["last_mode_change"]) < OFFSET_SETTLE_SECONDS
-                or report is None or report == track.get("power_at") or not current_power_evidence(now, live[room], shadow)):
+                or report is None or report == track.get("power_at")
+                or report-max(track["setting"][2], adapter["last_mode_change"]) < OFFSET_SETTLE_SECONDS
+                or not current_power_evidence(now, live[room], shadow)):
             continue
         track["power_at"] = report
         watts, off = numeric(adapter["power"]), shadow.get("reversal_low_cutoff")
@@ -448,7 +466,7 @@ def learn_setpoint_offset(local, topology, zones, live, readings, now):
                                                  "run": {}, "idle": {}, "at": now})
         for kind, weights in faded(entry, now).items():
             entry[kind] = {key: round(weight, 4) for key, weight in weights.items() if weight >= 0.01}
-        key = f"{setting-zone['measured']:.1f}"
+        key = f"{round(setting-zone['measured'], 1)+0.0:.1f}"
         entry[side][key] = round(entry[side].get(key, 0)+1, 4)
         entry["at"] = now
     for track in memory.values():
@@ -459,7 +477,7 @@ def learn_setpoint_offset(local, topology, zones, live, readings, now):
 
 def faded(entry, now):
     """The binned reports of an entry as they weigh at `now`."""
-    fade = 0.5**((now-entry["at"])/OFFSET_HALF_LIFE_SECONDS)
+    fade = 0.5**(max(0.0, now-entry["at"])/OFFSET_HALF_LIFE_SECONDS)
     return {kind: {key: weight*fade for key, weight in entry[kind].items()} for kind in ("run", "idle")}
 
 
