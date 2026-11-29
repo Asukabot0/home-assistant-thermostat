@@ -116,10 +116,12 @@ class CoastTests(unittest.TestCase):
                               "living": {"zone": "lounge", "influences": {"lounge": 1.0, "sleep": 0.35}}},
                 "zone_versions": {"sleep": "v1", "lounge": "v1"}}
 
-    def cycle(self, local, now, *, modes=None, watts=None, parked=None, points=None, actions=(), version="v1", report=None):
+    def cycle(self, local, now, *, modes=None, watts=None, parked=None, points=None, actions=(), version="v1", report=None,
+              changed=None):
         modes = {"bedroom": "off", "living": "off", **(modes or {})}
         watts = {"bedroom": 5, "living": 5, **(watts or {})}
-        live = {room: {"adapter": {"mode": modes[room], "power": watts[room], "from_power_s": 10},
+        live = {room: {"adapter": {"mode": modes[room], "power": watts[room], "from_power_s": 10,
+                                   **({"last_mode_change": changed} if changed is not None else {})},
                        "power_context": ["meter", 1]} for room in modes}
         readings = {room: {"power_evidence": {"context": ["meter", 1], "last_report": now-10 if report is None else report,
                                               "bands": {"high": {"threshold": 176}}}} for room in modes}
@@ -201,6 +203,55 @@ class CoastTests(unittest.TestCase):
                 self.cycle(local, 200, parked=stop, points=lounge)
                 self.cycle(local, 1300, parked=stop, points=lounge)
                 self.assertEqual("cool" in local["coast"]["living"]["modes"], counted)
+
+    def test_a_peer_that_ran_during_the_window_disturbs_it_even_after_running_again(self):
+        sleep = {"sleep": [[100, 24.2], [400, 23.6], [700, 23.4]]}
+        stop = {"bedroom": {"off_at": 150, "mode": "cool"}}
+        local = {}
+        for now in (0, 60, 120):
+            self.cycle(local, now, modes={"bedroom": "cool"}, watts={"bedroom": 400}, points=sleep)
+        for now in (200, 260):
+            self.cycle(local, now, modes={"living": "cool"}, watts={"living": 600}, parked=stop, points=sleep)
+        for now in range(400, 1100, 100):
+            self.cycle(local, now, parked=stop, points=sleep)
+
+        # The living unit runs again as the window closes, replacing its earlier run.
+        self.cycle(local, 1150, modes={"living": "cool"}, watts={"living": 600}, parked=stop, points=sleep)
+
+        self.assertEqual(local["coast"]["living"]["run"][1], 1140)
+        self.assertEqual((local["coast"]["bedroom"]["modes"], local["coast"]["bedroom"]["off_at"]), ({}, 150))
+
+    def test_a_restart_by_hand_ends_the_window_when_the_mode_changed(self):
+        lounge = {"lounge": [[100, 24.2], [250, 24.0], [400, 23.6]]}
+        local = {}
+        for now in (0, 60, 120):
+            self.cycle(local, now, modes={"living": "cool"}, watts={"living": 600}, points=lounge)
+        self.cycle(local, 200, parked={"living": {"off_at": 150, "mode": "cool"}}, points=lounge)
+
+        # Restarted at 300 s, first seen running at 460 s.
+        self.cycle(local, 460, modes={"living": "cool"}, points=lounge, changed=300)
+
+        self.assertEqual(local["coast"]["living"]["modes"]["cool"]["coast"], 0.2)
+
+    def test_a_new_zone_definition_drops_the_pending_stop(self):
+        lounge = {"lounge": [[100, 24.2], [400, 23.9], [700, 23.8]]}
+        stop = {"living": {"off_at": 150, "mode": "cool"}}
+        local = {}
+        for now in (0, 60, 120):
+            self.cycle(local, now, modes={"living": "cool"}, watts={"living": 600}, points=lounge)
+        self.cycle(local, 200, parked=stop, points=lounge)
+        self.cycle(local, 300, parked=stop, points=lounge, version="v2")
+        self.assertEqual((local["coast"]["living"].get("pending"), local["coast"]["living"]["off_at"]), (None, 150))
+        self.cycle(local, 1300, parked=stop, points=lounge, version="v2")
+        self.assertEqual(local["coast"]["living"]["modes"], {})
+
+    def test_the_margin_applies_only_while_the_unit_draws_running_power(self):
+        local = {"coast": {"living": {"run": ["cool", 900, 1000], "modes": {
+            "cool": {"definition": "v1", "coast": 0.1, "spread": 0.1, "samples": 3, "at": 0}}}}}
+        self.assertAlmostEqual(zone_control.running_coast(local, "living", "cool", 1100), 0.2)
+        self.assertEqual(zone_control.running_coast(local, "living", "cool", 1200), 0.0)
+        self.assertEqual(zone_control.running_coast(local, "living", "heat", 1100), 0.0)
+        self.assertEqual(zone_control.running_coast(local, "bedroom", "cool", 1100), 0.0)
 
     def test_mean_and_spread_of_three_stops_give_the_margin(self):
         local = {}

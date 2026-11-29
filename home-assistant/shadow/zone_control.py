@@ -608,12 +608,12 @@ def learn_coast(local, topology, live, readings, parked, actions, now, policy=PO
     zone report before the stop the zone moves until it turns back by
     `minimum_progress_c` or `sparse_report_age_seconds` pass. The window ends
     early when the unit runs again or another unit influencing the zone starts
-    or strengthens, and the stop is skipped when such a unit ran during it. A
-    stop stays pending until its window ends, also once the unit is no longer
-    parked. Each stop counts once. The mean, and from the second stop the
-    absolute deviation from it, are averaged with weight COAST_ALPHA after the
-    first samples. Entries of units no longer configured, or of another zone
-    definition, are dropped.
+    or strengthens, and the stop is skipped when such a unit drew running power
+    during it. A stop stays pending until its window ends, also once the unit is
+    no longer parked, and is dropped with a new zone definition. Each stop
+    counts once. The mean, and from the second stop the absolute deviation from
+    it, are averaged with weight COAST_ALPHA after the first samples. Entries of
+    units no longer configured, or of another zone definition, are dropped.
     """
     memory = local.setdefault("coast", {})
     for room in list(memory):
@@ -625,28 +625,44 @@ def learn_coast(local, topology, live, readings, parked, actions, now, policy=PO
         modes = memory[room].setdefault("modes", {})
         for mode in [m for m, entry in modes.items() if entry.get("definition") != definition]:
             del modes[mode]
-    for room in topology["actuators"]:
+        pending = memory[room].get("pending")
+        if pending is not None and pending.get("definition") != definition:
+            memory[room]["off_at"] = pending["off_at"]
+            del memory[room]["pending"]
+    for room, unit in topology["actuators"].items():
         if room not in live:
             continue
-        adapter, shadow = live[room]["adapter"], readings.get(room) or {}
-        track = memory.setdefault(room, {"modes": {}})
+        adapter, track = live[room]["adapter"], memory.setdefault(room, {"modes": {}})
         stop, run = parked.get(room), track.get("run")
         if (stop is not None and stop["mode"] in ACTIVE
                 and stop["off_at"] not in (track.get("off_at"), (track.get("pending") or {}).get("off_at"))):
-            track["pending"] = {"off_at": stop["off_at"], "mode": stop["mode"], "running": run is not None
+            track["pending"] = {"off_at": stop["off_at"], "mode": stop["mode"],
+                                "definition": topology["zone_versions"][unit["zone"]], "running": run is not None
                                 and run[0] == stop["mode"] and abs(stop["off_at"]-run[2]) <= POWER_REPORT_GAP_SECONDS}
         pending = track.get("pending")
         if pending is not None and "resumed" not in pending and adapter.get("mode") in ACTIVE:
-            pending["resumed"] = now
+            changed = adapter.get("last_mode_change")
+            pending["resumed"] = min(now, changed) if changed is not None and changed > pending["off_at"] else now
+    for room in topology["actuators"]:
+        if room not in live:
+            continue
+        adapter, shadow, track = live[room]["adapter"], readings.get(room) or {}, memory[room]
         watts = numeric(adapter.get("power"))
         high = ((shadow.get("power_evidence") or {}).get("bands", {}).get("high") or {}).get("threshold")
-        if (adapter.get("mode") in ACTIVE and watts is not None and high is not None and watts > high
+        if not (adapter.get("mode") in ACTIVE and watts is not None and high is not None and watts > high
                 and current_power_evidence(now, live[room], shadow)):
-            report = shadow["power_evidence"]["last_report"]
-            if run is None or run[0] != adapter["mode"] or report-run[2] > POWER_REPORT_GAP_SECONDS:
-                track["run"] = [adapter["mode"], report, report]
-            else:
-                run[2] = max(run[2], report)
+            continue
+        report, run = shadow["power_evidence"]["last_report"], track.get("run")
+        if run is None or run[0] != adapter["mode"] or report-run[2] > POWER_REPORT_GAP_SECONDS:
+            track["run"] = [adapter["mode"], report, report]
+        else:
+            run[2] = max(run[2], report)
+        # A later run would replace this one, so the stops it disturbs note it now.
+        for peer, other in memory.items():
+            pending = other.get("pending")
+            if (peer != room and pending is not None and report > pending["off_at"]
+                    and topology["actuators"][peer]["zone"] in topology["actuators"][room]["influences"]):
+                pending["disturbed_at"] = min(pending.get("disturbed_at", report), report)
     window = policy["sparse_report_age_seconds"]
     for room, unit in topology["actuators"].items():
         track = memory.get(room) or {}
@@ -673,8 +689,9 @@ def learn_coast(local, topology, live, readings, parked, actions, now, policy=PO
             continue
         track["off_at"] = off
         del track["pending"]
-        disturbed = any(other.get("run") and other["run"][2] >= off and other["run"][1] <= end
-                        for peer, other in memory.items() if peer != room and key in topology["actuators"][peer]["influences"])
+        disturbed = pending.get("disturbed_at", end+1) <= end or any(
+            other.get("run") and other["run"][2] >= off and other["run"][1] <= end
+            for peer, other in memory.items() if peer != room and key in topology["actuators"][peer]["influences"])
         if not pending["running"] or not after or off-reference[0] > window or disturbed:
             continue
         sample = max(0.0, direction*(extreme-reference[1]))
@@ -698,6 +715,18 @@ def coast_margin(local, room, mode):
     return entry["coast"]+entry["spread"]
 
 
+def running_coast(local, room, mode, now):
+    """The coast margin of a unit whose latest running power report in `mode` is current, otherwise none.
+
+    The coast is learned from stops out of running power; a unit already idling
+    at low power has little left to coast.
+    """
+    run = ((local.get("coast") or {}).get(room) or {}).get("run")
+    if not run or run[0] != mode or now-run[2] > POWER_REPORT_GAP_SECONDS:
+        return 0.0
+    return coast_margin(local, room, mode)
+
+
 def public_coast(memory):
     return [{"unit": room, "mode": mode, "coast": entry["coast"], "spread": entry["spread"], "samples": entry["samples"],
              "at": entry["at"]} for room, track in sorted(memory.items()) for mode, entry in sorted(track.get("modes", {}).items())]
@@ -714,18 +743,6 @@ def reversals(commands, room, since):
             count += 1
         last = action["value"]
     return count
-
-def running_coast(local, room, mode, now):
-    """The coast margin of a unit whose latest running power report in `mode` is current, otherwise none.
-
-    The coast is learned from stops out of running power; a unit already idling
-    at low power has little left to coast.
-    """
-    run = ((local.get("coast") or {}).get(room) or {}).get("run")
-    if not run or run[0] != mode or now-run[2] > POWER_REPORT_GAP_SECONDS:
-        return 0.0
-    return coast_margin(local, room, mode)
-
 
 
 def reversal_wait(room, mode, target, parked, now, state, trace, topology, policy=POLICY):
