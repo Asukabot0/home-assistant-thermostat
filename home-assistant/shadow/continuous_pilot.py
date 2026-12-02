@@ -259,6 +259,9 @@ def yielded(state, room, now):
             return f"开机多次未生效，暂停重试至 {clock(failure['hold_until'])}"
         if now < failure.get("retry_at", 0):
             return f"开机未生效，{clock(failure['retry_at'])} 后重试"
+        if now - failure.get("at", now) > reconcile_setting("start_failure_reset_seconds"):
+            del state["start_failures"][room]
+            audit("start_failure_expired", room=room, count=failure.get("count"))
     return None
 
 
@@ -330,6 +333,23 @@ def settle(state, live, now, *, trial=True):
                         "power_age_s": round(values["adapter"]["from_power_s"]), "reported": list(signature),
                         "temperature_report_at": values.get("temperature_report_at"),
                         "power_report_at": values["adapter"].get("power_report_at")}
+    # Clear start_failures whenever an active run after the failure produces real running power,
+    # even if compressor spin-up occurred after start_verify_seconds (e.g. following a strengthen step).
+    for room, failure in list(state.get("start_failures", {}).items()):
+        values = live.get(room)
+        if not values:
+            continue
+        adapter = values["adapter"]
+        watts = numeric(adapter.get("power"))
+        age = numeric(adapter.get("from_power_s"))
+        if (adapter.get("mode") in ACTIVE and watts is not None and watts >= running_watts(room)
+                and age is not None and 0 <= age <= POWER_REPORT_GAP_SECONDS):
+            report_at = adapter.get("power_report_at")
+            if report_at is None:
+                report_at = now - age
+            if report_at > failure.get("at", 0) and (adapter.get("last_mode_change") or 0) >= failure.get("at", 0):
+                state["start_failures"].pop(room, None)
+                audit("start_verified_by_power", room=room, command_at=failure.get("command_at"), watts=watts)
 
 
 def archive_actions(path, state, now):

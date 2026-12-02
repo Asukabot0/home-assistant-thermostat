@@ -15,6 +15,7 @@ import time
 from zoneinfo import ZoneInfo
 
 from cadence import JOURNALS, SHARED_ROOMS, TRIALS_SCHEMA, latest_beeps
+from house_policy import POLICY
 from model import Activity, advise, calibrate, identify, numeric
 from pilot_review import trial_review
 from steady_learning import (
@@ -339,6 +340,21 @@ def reversal_low_cutoff(config, model_cutoff):
     return min(ceiling, model_cutoff) if ceiling is not None and ceiling > 0 else None
 
 
+def compressor_cutoff(config, policy=POLICY):
+    """Power threshold separating fan-only idling from active compressor output."""
+    override = numeric((config or {}).get("compressor_min_watts"))
+    if override is not None and override > 0:
+        return override
+    floor = numeric(policy.get("compressor_min_watts", 45.0))
+    base = floor if floor is not None and floor > 0 else 45.0
+    reference = (config or {}).get("verified_off_power")
+    if isinstance(reference, dict) and reference.get("entity") == (config or {}).get("power"):
+        ceiling = numeric(reference.get("ceiling_w"))
+        if ceiling is not None and ceiling > 0:
+            return max(base, 2 * ceiling)
+    return base
+
+
 def power_evidence(at, reports, context, thresholds, previous):
     """Count elapsed time between distinct, contiguous reports in one observation context."""
     previous = previous or {}
@@ -470,6 +486,7 @@ def load_room(db, rooms, recorder, code, config, tick, actual_beep, shared_simul
     _, power_state = power_state_window(recorder, config["power"], observed_since, tick+60)
     low_cutoff, _ = low_power_span(tick, (), model)
     verified_low = reversal_low_cutoff(config, low_cutoff)
+    comp_cutoff = compressor_cutoff(config)
     high_cutoff = model["edges_w"][-1] if model and model["edges_w"] else None
     evidence = None
     if (context is not None and observed_at is not None and as_of is not None
@@ -489,7 +506,8 @@ def load_room(db, rooms, recorder, code, config, tick, actual_beep, shared_simul
                 previous = saved.get("power_evidence")
                 break
         evidence = power_evidence(observed_at, recent, context,
-                                  {"low": verified_low, "above_low": verified_low, "high": high_cutoff, "learning": low_cutoff}, previous)
+                                  {"low": verified_low, "above_low": verified_low, "compressor": comp_cutoff,
+                                   "high": high_cutoff, "learning": low_cutoff}, previous)
         evidence_status = ("power_only" if power_without_room_sample else "ready") if evidence["last_report"] is not None else "no_fresh_report"
     bands = evidence["bands"] if evidence else {}
     low_seconds = bands.get("low", {}).get("seconds", 0)
@@ -547,6 +565,7 @@ def load_room(db, rooms, recorder, code, config, tick, actual_beep, shared_simul
                     "watts": latest["watts"] if latest else None,
                     "low_power_cutoff": low_cutoff,
                     "reversal_low_cutoff": verified_low,
+                    "compressor_cutoff": comp_cutoff,
                     "low_power_seconds": low_seconds,
                     "above_low_seconds": above_low_seconds,
                     "above_high_seconds": above_high_seconds,

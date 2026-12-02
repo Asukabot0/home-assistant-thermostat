@@ -1,4 +1,5 @@
 """Join live, dated power reports to the durable Recorder evidence ledger."""
+from house_policy import POLICY
 from model import numeric
 from service import POWER_REPORT_GAP_SECONDS, power_evidence
 
@@ -39,7 +40,11 @@ def attach(now, live, shadow, state):
         older = persisted
     edge = shadow.get("edges") or ()
     low = shadow.get("reversal_low_cutoff")
-    thresholds = {"low": low, "above_low": low, "high": edge[-1] if edge else None,
+    comp = shadow.get("compressor_cutoff")
+    if comp is None:
+        comp = POLICY.get("compressor_min_watts", 45.0)
+    thresholds = {"low": low, "above_low": low, "compressor": comp,
+                  "high": edge[-1] if edge else None,
                   "learning": shadow.get("low_power_cutoff")}
     # Two independent sources have recorded these exact source/epoch/report
     # pairs. When Recorder coalesces last_reported, a live pair survives.
