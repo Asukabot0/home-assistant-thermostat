@@ -183,14 +183,24 @@ class CascadeControlTests(unittest.TestCase):
         self.assertEqual(len(state["commands"]), 1)
 
     def test_opposite_mode_respects_coupling_and_opposite_operation_flag(self):
-        # 1) opposite_operation=False -> bedroom heat forces uncoupled study cool to exit first.
+        # 1) opposite_operation=False -> bedroom heat forces uncoupled study cool to exit via cascade_handoff_off first,
+        # and bedroom must wait for verified low-power shutdown + post-stop temperature reports before starting.
         self.set_opposite(False)
         self.scene(bed=("off", 24, 23.1, 1), lounge=("off", 25, 24.0, 1), study=("cool", 25, 24.0, 140))
         self.h.park("bedroom", previous="heat", ago=4000)
         self.run_cycle(bed=23.1, lounge=24.0, study=24.0, powers={"study": 140})
         self.run_cycle(60, bed=23.1, lounge=24.0, study=24.0, powers={"study": 140})
         state = self.run_cycle(360, bed=23.1, lounge=24.0, study=24.0, powers={"study": 140})
-        self.assertEqual(self.commands(state), [("study", "energy_off", "off")])
+        self.assertEqual(self.commands(state), [("study", "cascade_handoff_off", "off")])
+        # Study adapter echoes off on next cycle, but power is STILL 140 W -> parked with handoff=True and bedroom MUST wait!
+        state = self.run_cycle(20, bed=23.1, lounge=24.0, study=24.0, powers={"study": 140}, low_s=0)
+        self.assertTrue(state["parked"]["study"].get("handoff"))
+        self.assertEqual(len(state["commands"]), 1)
+        self.assertEqual(self.status("bedroom"), "wait_opposite_or_observation")
+        # Once study drops to low power for lower_output_observe_seconds (180 s) AND both report post-stop -> bedroom starts!
+        self.run_cycle(100, bed=23.1, lounge=24.0, study=24.0, powers={"study": 1}, low_s=100)
+        state = self.run_cycle(120, bed=23.1, lounge=24.0, study=24.0, powers={"study": 1}, low_s=220)
+        self.assertEqual(self.commands(state)[-1], ("bedroom", "energy_start", "heat"))
 
         # 2) opposite_operation=True -> uncoupled bedroom heat starts while study keeps cooling!
         self.h.journal.unlink(missing_ok=True)
@@ -248,6 +258,34 @@ class CascadeControlTests(unittest.TestCase):
             set(self.rooms), state, self.rooms, policy=pilot.POLICY, topology=self.topology, trace=trace,
         )
         self.assertIsNotNone(blocked)
+
+    def test_unconfirmed_influencing_command_blocks_cascade_strengthening(self):
+        self.scene(bed=("off", 25, 24.0, 1), lounge=("cool", 25, 24.8, 19), study=("off", 25, 24.0, 1))
+        # Study has an unconfirmed command and a held lock group -> influences office AND lounge (0.35).
+        self.h.update_state(
+            holds={"study": "伴侣回报超时或与指令不一致，已暂停复发"},
+            commands=[{
+                "room": "study", "kind": "mode", "value": "cool", "before": ["off", 25, "auto"],
+                "sent_at": self.h.now - 100, "status": "unconfirmed", "purpose": "energy_start",
+                "expected": ["cool"], "followup": {}, "physical_verified": False,
+            }],
+        )
+        self.run_cycle(bed=24.0, lounge=24.8, study=24.0, powers={"living": 19})
+        self.run_cycle(60, bed=24.0, lounge=24.8, study=24.0, powers={"living": 19})
+        state = self.run_cycle(360, bed=24.0, lounge=24.8, study=24.0, powers={"living": 19})
+        trace = self.trace()
+        self.assertIn("lounge", trace["uncertain_zones"])
+        # Running living AC must NOT ignite/boost while lounge is uncertain.
+        self.assertEqual([c for c in state["commands"] if c["room"] == "living"], [])
+        self.assertEqual(self.status("living"), "unconfirmed_influencing_equipment")
+        # Independent safety kernel final_gate also blocks strengthening directly.
+        readings = {r: pilot.room_advice(r, self.h.live[r]["signature"][0], offsets=self.h.live[r]["offsets"],
+                                         feedback=self.h.live[r], house_since=0) for r in self.rooms}
+        gate_reason = final_gate(
+            ("living", "temperature", 24, "cascade_ignite"), self.h.now, self.h.live, readings,
+            set(self.rooms), state, self.rooms, policy=pilot.POLICY, topology=self.topology, trace=trace,
+        )
+        self.assertEqual(gate_reason, "区域受未确认指令影响，暂停加码")
 
 
 if __name__ == "__main__":

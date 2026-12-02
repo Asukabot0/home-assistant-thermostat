@@ -91,6 +91,25 @@ def compatible_opposite(room, mode, peer, peer_mode, topology):
     return not coupled(home_a, home_b, topology)
 
 
+def cascade_exit_wait(room, direction, now, live, readings, state, topology, policy):
+    """Require verified low-power shutdown (and post-stop reports on handoff) from incompatible parked peers."""
+    for peer, parked in state.get("parked", {}).items():
+        if peer == room or peer not in live or live[peer]["adapter"]["mode"] != "off":
+            continue
+        prev_mode = parked.get("mode")
+        if prev_mode not in ACTIVE or compatible_opposite(room, direction, peer, prev_mode, topology):
+            continue
+        quiet = quiet_power(now, live[peer], readings.get(peer, {}), policy["lower_output_observe_seconds"],
+                            after=parked["off_at"])
+        if not quiet:
+            return True
+        if parked.get("handoff"):
+            if ((live[room].get("temperature_report_at") or 0) <= parked["off_at"]
+                    or (live[peer].get("temperature_report_at") or 0) <= parked["off_at"]):
+                return True
+    return False
+
+
 def initial_setpoint(room, mode, home_zone, limits, policy=POLICY):
     """Physics-based start setpoint: gentle (+1/-1) for mild error, target for large deficit."""
     bounds = setpoint_bounds(limits)
@@ -528,14 +547,17 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 p for p, m in modes.items() if p != room and desired in ACTIVE
                 and not compatible_opposite(room, desired, p, m, topology)
             ]
+            waiting_exit = bool(desired in ACTIVE and cascade_exit_wait(room, desired, now, live, readings, state, topology, policy))
             if (desired in ACTIVE and room in state["parked"] and desired in adapter["modes"]
-                    and not local_zone["report_overdue"] and not incompatible_peers):
+                    and home not in uncertain and not local_zone["report_overdue"]
+                    and not incompatible_peers and not waiting_exit):
                 candidates.append((4, rank, room, "mode", desired, "energy_start"))
                 reasons[room] = "cascade_start"
             else:
                 reasons[room] = (
+                    "unconfirmed_influencing_equipment" if home in uncertain else
                     "wait_overdue_report" if local_zone["report_overdue"] else
-                    "wait_opposite_or_observation" if incompatible_peers else
+                    "wait_opposite_or_observation" if (incompatible_peers or waiting_exit) else
                     "no_admissible_start"
                 )
             continue
@@ -574,7 +596,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
         own_critical = local_zone.get("error") is not None and direction * (local_zone["target"] - local_zone["measured"]) >= policy["comfort_band"] - TEMP_EPSILON
         red_risk = any(r["reason"] == "peer_comfort_risk" for r in risks) and not own_critical
 
-        def stop_or_min_run_ease(stop_reason):
+        def stop_or_min_run_ease(stop_reason, *, off_purpose="energy_off"):
             if since_mode < policy["min_run_seconds"]:
                 if setting_val != weakest and not increases_output(mode, setting_val, weakest):
                     candidates.append((0, rank, room, "temperature", weakest, "min_run_easing"))
@@ -582,11 +604,11 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 else:
                     reasons[room] = "ease_within_minimum_runtime"
             else:
-                candidates.append((0, rank, room, "mode", "off", "energy_off"))
+                candidates.append((0, rank, room, "mode", "off", off_purpose))
                 reasons[room] = stop_reason
 
         if blocks_needed:
-            stop_or_min_run_ease("exit_contrary_or_risky_output")
+            stop_or_min_run_ease("exit_contrary_or_risky_output", off_purpose="cascade_handoff_off")
             continue
 
         if red_risk:
@@ -640,11 +662,13 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 reasons[room] = "cascade_idle_hold"
             continue
 
-        # Check incompatible opposite-mode peers before any strengthening.
+        # Check incompatible opposite-mode peers, verified handoff exits, and unconfirmed commands before strengthening.
         opposite_running = [
             p for p, m in modes.items() if p != room
             and not compatible_opposite(room, mode, p, m, topology)
         ]
+        waiting_exit = cascade_exit_wait(room, mode, now, live, readings, state, topology, policy)
+        zone_uncertain = home in uncertain
         ignite_wait = setting(policy, "cascade_heat_ignite_wait_seconds" if mode == "heat" else "cascade_ignite_wait_seconds")
 
         if effort == "cruise":
@@ -658,7 +682,9 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 reasons[room] = "observe_local_response"
                 continue
             if not comp_running:
-                if opposite_running:
+                if zone_uncertain:
+                    reasons[room] = "unconfirmed_influencing_equipment"
+                elif opposite_running or waiting_exit:
                     reasons[room] = "wait_opposite_or_observation"
                 elif local_zone["report_overdue"]:
                     reasons[room] = "wait_overdue_report"
@@ -680,7 +706,9 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
 
         # effort == "boost"
         if not comp_running:
-            if opposite_running:
+            if zone_uncertain:
+                reasons[room] = "unconfirmed_influencing_equipment"
+            elif opposite_running or waiting_exit:
                 reasons[room] = "wait_opposite_or_observation"
             elif local_zone["report_overdue"]:
                 reasons[room] = "wait_overdue_report"
@@ -700,7 +728,9 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
             new_report = own is None or (local_zone["at"] is not None and local_zone["at"] > own["proxy_at"] + lag)
             slope = local_zone.get("recent_trend") or local_zone.get("trend")
             improving = slope is not None and direction * slope["delta"] >= policy["minimum_progress_c"]
-            if opposite_running:
+            if zone_uncertain:
+                reasons[room] = "unconfirmed_influencing_equipment"
+            elif opposite_running or waiting_exit:
                 reasons[room] = "wait_opposite_or_observation"
             elif local_zone["report_overdue"]:
                 reasons[room] = "wait_overdue_report"

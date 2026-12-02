@@ -288,13 +288,13 @@ def settle(state, live, now, *, trial=True):
                 if TOPOLOGY is None and action["kind"] == "temperature" and action.get("target_at_send") is not None and mode in ACTIVE:
                     state.setdefault("last_mode_setting", {}).setdefault(room, {})[mode] = {
                         "target": action["target_at_send"], "value": setpoint, "at": action["proxy_at"]}
-                if action["purpose"] in {"energy_off", "handoff_off"}:
+                if action["purpose"] in {"energy_off", "handoff_off", "cascade_handoff_off"}:
                     if TOPOLOGY is None and action.get("target_at_send") is not None and numeric(action["before"][1]) is not None:
                         state.setdefault("last_mode_setting", {}).setdefault(room, {})[action["before"][0]] = {
                             "target": action["target_at_send"], "value": action["before"][1], "at": action["proxy_at"]}
                     state.setdefault("parked", {})[room] = {"off_at": action["proxy_at"],
                         "mode": action["before"][0], "started_at": action["before_mode_at"]}
-                    if action["purpose"] == "handoff_off":
+                    if action["purpose"] in {"handoff_off", "cascade_handoff_off"}:
                         state["parked"][room]["handoff"] = True
                 elif action["purpose"] == "energy_start":
                     state.setdefault("parked", {}).pop(room, None)

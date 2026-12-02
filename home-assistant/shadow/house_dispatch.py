@@ -78,14 +78,16 @@ def final_gate(candidate, now, live, readings, connected, state, configurations,
         if stronger:
             from zone_control import DIRECTION, allows_assistance, exit_wait, opposing_allowed
             if trace and trace.get("cascade") is not None:
-                from cascade_control import compatible_opposite
-                if exit_wait(room, value if kind == "mode" else mode, now, live, readings, state, policy):
+                from cascade_control import cascade_exit_wait, compatible_opposite
+                direction = value if kind == "mode" else mode
+                if cascade_exit_wait(room, direction, now, live, readings, state, topology, policy):
                     return "等待相反设备实测低耗和退出后反馈"
                 scope = trace["action_scopes"].get(room)
-                direction = value if kind == "mode" else mode
                 owners = {trace["owner"], *trace.get("co_owners", ())}
                 if not scope or scope["zone"] != home:
                     return "区域需求或作用范围已变化"
+                if home in trace.get("uncertain_zones", ()):
+                    return "区域受未确认指令影响，暂停加码"
                 if kind == "mode":
                     if (not local["qualified"] or local["direction"] != direction
                             or home not in owners or room not in trace["feasible"].get(home, ())):
