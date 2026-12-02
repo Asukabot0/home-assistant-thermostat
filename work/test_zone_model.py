@@ -281,6 +281,7 @@ class ControllerIntegrationTests(unittest.TestCase):
         self.h.setUp()
         self.topology = configure(json.loads(EXAMPLE.read_bytes()), pilot.ROOMS)
         self.enterContext(patch.object(pilot, "TOPOLOGY", self.topology))
+        self.enterContext(patch.dict(pilot.POLICY, cascade_control=0))
         self.audit = self.enterContext(patch.object(pilot, "audit"))
 
     def trace(self):

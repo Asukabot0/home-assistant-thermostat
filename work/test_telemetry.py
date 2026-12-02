@@ -278,6 +278,35 @@ class TelemetryTests(unittest.TestCase):
         command=public.record({"room":"living","kind":"mode","value":"heat","sent_at":3,"peak_watts":1.0},evidence.COMMAND_FIELDS)
         self.assertEqual(command["peak_watts"],1.0)
 
+    def test_dual_comfort_metrics_separate_primary_and_controller_readings(self):
+        topo={"zones":{"office":{"primary":"p","sensors":["a"],"fusion":"weighted","target":{"celsius":24},
+                                 "occupancy":["occ"]}},
+              "sensors":{"p":{"role":"primary","entity":"sensor.office_p"},
+                         "a":{"role":"auxiliary","entity":"sensor.office_a","weight":4.0},
+                         "occ":{"role":"occupancy","entity":"binary_sensor.office_mmwave","kind":"mmwave"}},
+              "actuators":{"study":{"zone":"office","influences":{"office":1},"lock_group":"study"}}}
+        rooms={"study":{"temperature":"sensor.office_p","adapter":"climate.s","power":"sensor.p"}}
+        public=evidence.PublicSchema("a"*64,rooms,topo)
+        cfg=public.configuration(rooms,topo,{"tracking_band":0.3})
+        z_alias=public.aliases["office"]
+        o_alias=public.aliases["occ"]
+        self.assertEqual(cfg["sensors"][o_alias]["role"],"occupancy")
+        self.assertEqual(cfg["sensors"][o_alias]["kind"],"mmwave")
+        self.assertEqual(cfg["zones"][z_alias]["occupancy"],[o_alias])
+        self.assertNotIn(b"office_mmwave",evidence.json_bytes(cfg))
+        # Build cycle rows where primary=25.2 (+1.2C) while fused/measured=24.2 (+0.2C)
+        rows=[public.audit({"event":"cycle","at":60*i+10,"rooms":{"study":{"ready":True}},
+                            "assessment":{"zones":{"office":{"measured":24.2,"target":24.0,"quality":"fresh","at":60*i,
+                                          "primary_reading":{"value":25.2,"quality":"fresh","at":60*i}}}}})
+              for i in range(5)]
+        p_frames=evidence.independent_minutes(rows,topo,public)
+        c_frames=evidence.controller_minutes(rows,topo,public)
+        stats=evidence.summarize(p_frames,[],{},[z_alias],[],rows,0,300,0.3,controller_frames=c_frames)
+        self.assertEqual(stats["zones"][z_alias]["inside_0_7_pct"],0.0)
+        self.assertEqual(stats["controller_zones"][z_alias]["inside_0_7_pct"],100.0)
+        self.assertEqual(stats["joint_temperature_pct"]["0.7"],0.0)
+        self.assertEqual(stats["controller_joint_temperature_pct"]["0.7"],100.0)
+
 
 if __name__=="__main__":
     unittest.main()

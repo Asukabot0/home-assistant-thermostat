@@ -35,6 +35,7 @@ class UnifiedCycleTests(unittest.TestCase):
         self.h.setUp()
         self.topology=configure(json.loads(EXAMPLE.read_bytes()),pilot.ROOMS)
         self.enterContext(patch.object(pilot,"TOPOLOGY",self.topology))
+        self.enterContext(patch.dict(pilot.POLICY,cascade_control=0))
         self.audit=self.enterContext(patch.object(pilot,"audit"))
 
     def scene(self, bed=("heat",22,23.4,8), lounge=("off",25,24.0,8), study=("off",25,24.0,8)):
@@ -881,6 +882,7 @@ class ThreeZoneStarTopologyTests(unittest.TestCase):
         self.topology=configure(json.loads(THREE_ZONE_EXAMPLE.read_bytes()),self.rooms)
         self.enterContext(patch.object(pilot,"ROOMS",self.rooms))
         self.enterContext(patch.object(pilot,"TOPOLOGY",self.topology))
+        self.enterContext(patch.dict(pilot.POLICY,cascade_control=0))
         self.audit=self.enterContext(patch.object(pilot,"audit"))
 
     def scene(self, bed=("off",24,24.0,8), lounge=("off",24,24.0,8), study=("off",24,24.0,8)):

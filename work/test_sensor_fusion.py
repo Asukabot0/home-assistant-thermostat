@@ -129,6 +129,36 @@ class FusionTests(unittest.TestCase):
                          910, self.policy)
         self.assertEqual((detail["sensors"]["x"]["pairs"], detail["sensors"]["x"]["offset"]), (1, 0.0))
 
+    def test_diurnal_drift_stale_aux_holds_local_delta_without_ema_jump(self):
+        self.topology["sensors"]["x"]["weight"] = 4.0
+        memory, zone = {}, self.zone("weighted")
+        # Learn positive overnight offset (+0.6 C)
+        for i in range(8):
+            fuse(zone, self.topology, {"p": reading(24.0, 100*i, "sensor.p"), "x": reading(24.6, 100*i+10)},
+                 memory, 100*i+20, self.policy)
+        # Afternoon flips negative: primary=25.0, aux=23.8 (diff=-1.2, while slow EMA is still positive)
+        t = 1200
+        for step, (pv, av) in enumerate([(24.5, 24.1), (24.8, 23.9), (25.0, 23.8)]):
+            fresh, _ = fuse(zone, self.topology, {"p": reading(pv, t+step*100, "sensor.p"), "x": reading(av, t+step*100+10)},
+                            memory, t+step*100+20, self.policy)
+        self.assertGreater(memory["x"]["offset"], -0.3)
+        # Aux now goes stale for 4 minutes while primary stays 25.0 -> zero jump
+        stale, held = fuse(zone, self.topology, {"p": reading(25.0, t+400, "sensor.p"),
+                                                 "x": reading(23.8, t+210, quality="stale")},
+                           memory, t+450, self.policy)
+        self.assertTrue(held["sensors"]["x"]["estimated"])
+        self.assertAlmostEqual(stale["value"], fresh["value"], places=4)
+        # Primary rises +0.2 -> local delta carries aux_est +0.2 smoothly
+        stale_rise, _ = fuse(zone, self.topology, {"p": reading(25.2, t+700, "sensor.p"),
+                                                   "x": reading(23.8, t+210, quality="stale")},
+                             memory, t+750, self.policy)
+        self.assertAlmostEqual(stale_rise["value"], fresh["value"]+0.2, places=4)
+        # After fusion_local_hold_seconds (1800s), estimate blends back toward EMA offset
+        long_stale, _ = fuse(zone, self.topology, {"p": reading(25.0, t+5000, "sensor.p"),
+                                                   "x": reading(23.8, t+210, quality="stale")},
+                             memory, t+5050, self.policy)
+        self.assertGreater(long_stale["value"], fresh["value"]+0.2)
+
 
 class TopologyFusionTests(unittest.TestCase):
     def definition(self):
@@ -184,6 +214,28 @@ class TopologyFusionTests(unittest.TestCase):
         self.assertEqual(memory["trackers"]["lounge"]["identity"], expected)
         self.assertEqual(zones["lounge"]["measured"], primary["value"])
         self.assertEqual(zones["lounge"]["fusion"]["mode"], "primary")
+
+    def test_readonly_occupancy_sensors_do_not_change_versions_or_control_inputs(self):
+        from topology import extra_inputs
+        base = self.definition()
+        before = configure(base, pilot.ROOMS)
+        with_occ = deepcopy(base)
+        with_occ["sensors"]["lounge_mmwave"] = {"role": "occupancy", "entity": "binary_sensor.lounge_presence", "kind": "mmwave"}
+        with_occ["sensors"]["lounge_pir"] = {"role": "occupancy", "entity": "binary_sensor.lounge_pir", "kind": "pir"}
+        with_occ["zones"]["lounge"]["occupancy"] = ["lounge_mmwave", "lounge_pir"]
+        after = configure(with_occ, pilot.ROOMS)
+        self.assertEqual(before["zone_versions"], after["zone_versions"])
+        self.assertEqual(before["action_versions"], after["action_versions"])
+        self.assertEqual(before["learning_versions"], after["learning_versions"])
+        requested = []
+        extra_inputs(lambda path: requested.append(path) or {}, after)
+        self.assertNotIn("states/binary_sensor.lounge_presence", requested)
+        self.assertNotIn("states/binary_sensor.lounge_pir", requested)
+        # Invalid occupancy reference is rejected
+        bad = deepcopy(with_occ)
+        bad["zones"]["lounge"]["occupancy"] = ["lounge_primary"]
+        with self.assertRaises(ValueError):
+            configure(bad, pilot.ROOMS)
 
 
 if __name__ == "__main__":

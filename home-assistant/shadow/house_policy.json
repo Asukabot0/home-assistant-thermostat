@@ -79,5 +79,20 @@
   "influence_plausible_margin": 0.3,
   "fusion_offset_min_pairs": 6,
   "fusion_hold_seconds": 7200,
-  "fusion_failover_seconds": 3600
+  "fusion_failover_seconds": 3600,
+  "fusion_local_hold_seconds": 1800,
+  "cascade_control": 1,
+  "compressor_min_watts": 45,
+  "cruise_max_watts": 260,
+  "boost_min_watts": 240,
+  "cascade_start_dwell_seconds": 600,
+  "cascade_start_span_seconds": 300,
+  "cascade_boost_error_c": 0.6,
+  "cascade_idle_error_c": -0.25,
+  "cascade_ignite_wait_seconds": 240,
+  "cascade_heat_ignite_wait_seconds": 480,
+  "cascade_modulate_wait_seconds": 180,
+  "cascade_boost_wait_seconds": 480,
+  "cascade_hysteresis_lock_seconds": 900,
+  "cascade_forecast_seconds": 600
 }

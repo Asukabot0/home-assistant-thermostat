@@ -125,9 +125,8 @@ class DashboardCollectorTests(unittest.TestCase):
         # shadow.sqlite3 series should also load read-only
         self.assertIn("bedroom", snap_dwell["shadow_series"])
 
-        # Continue until dwell qualifies (20m across independent reports) -> command dispatched -> in_flight accepted
+        # Continue until dwell qualifies (10m across independent reports under cascade_control) -> in_flight accepted
         step(600, bed=23.32, lounge=23.95)
-        step(600, bed=23.30, lounge=23.95)
         self.assertEqual(len(h.calls), 1)
         snap_inflight = collect_snapshot(paths, now=h.now + 10)
         self.assertEqual(snap_inflight["next_command"]["stage"], "in_flight")

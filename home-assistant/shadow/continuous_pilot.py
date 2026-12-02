@@ -21,9 +21,10 @@ from house_policy import ACTIVE, INDEPENDENT, POLICY
 from heating_pilot import DATA_DIR, ha_client, publish
 from model import increases_output, numeric
 from pilot_gate import ROOMS, matching_feedback, room_advice, room_feedback
-from service import CONFIG, POWER_REPORT_GAP_SECONDS, encode, local
+from service import CONFIG, POWER_REPORT_GAP_SECONDS, compressor_cutoff, encode, local
 from live_evidence import attach as attach_power
 from topology import extra_inputs, read_topology
+import cascade_control
 from zone_control import (allows_assistance, assistance_initial, coordinate as coordinate_zones, learned_initial,
                           resting_setting)
 
@@ -149,10 +150,7 @@ def put_state(path, state):
 
 
 def running_watts(room):
-    reference = ROOMS[room].get("verified_off_power")
-    matched = isinstance(reference, dict) and reference.get("entity") == ROOMS[room]["power"]
-    ceiling = numeric(reference.get("ceiling_w")) if matched else None
-    return max(RUNNING_WATTS_FLOOR, 2*ceiling) if ceiling is not None and ceiling > 0 else RUNNING_WATTS_FLOOR
+    return compressor_cutoff(ROOMS[room], POLICY)
 
 
 def is_start(action):
@@ -200,7 +198,7 @@ def reconcile_report(state, room, values, now):
                     and last["sent_at"] != failures.get(room, {}).get("command_at")
                     and reconcile_setting("start_power_grace_seconds") <= now-last["proxy_at"]
                     <= reconcile_setting("start_verify_seconds")
-                    and last.get("peak_watts") is not None and last["peak_watts"] < running_watts(room))
+                    and last.get("peak_watts") is not None and last["peak_watts"] <= running_watts(room))
     overrides = state.setdefault("external_overrides", {})
     _, batch = transition_for(state, room)
     if batch and room in batch["members"]:
@@ -259,6 +257,9 @@ def yielded(state, room, now):
             return f"开机多次未生效，暂停重试至 {clock(failure['hold_until'])}"
         if now < failure.get("retry_at", 0):
             return f"开机未生效，{clock(failure['retry_at'])} 后重试"
+        if now - failure.get("at", now) > reconcile_setting("start_failure_reset_seconds"):
+            del state["start_failures"][room]
+            audit("start_failure_expired", room=room, count=failure.get("count"))
     return None
 
 
@@ -284,13 +285,13 @@ def settle(state, live, now, *, trial=True):
                 if TOPOLOGY is None and action["kind"] == "temperature" and action.get("target_at_send") is not None and mode in ACTIVE:
                     state.setdefault("last_mode_setting", {}).setdefault(room, {})[mode] = {
                         "target": action["target_at_send"], "value": setpoint, "at": action["proxy_at"]}
-                if action["purpose"] in {"energy_off", "handoff_off"}:
+                if action["purpose"] in {"energy_off", "handoff_off", "cascade_handoff_off"}:
                     if TOPOLOGY is None and action.get("target_at_send") is not None and numeric(action["before"][1]) is not None:
                         state.setdefault("last_mode_setting", {}).setdefault(room, {})[action["before"][0]] = {
                             "target": action["target_at_send"], "value": action["before"][1], "at": action["proxy_at"]}
                     state.setdefault("parked", {})[room] = {"off_at": action["proxy_at"],
                         "mode": action["before"][0], "started_at": action["before_mode_at"]}
-                    if action["purpose"] == "handoff_off":
+                    if action["purpose"] in {"handoff_off", "cascade_handoff_off"}:
                         state["parked"][room]["handoff"] = True
                 elif action["purpose"] == "energy_start":
                     state.setdefault("parked", {}).pop(room, None)
@@ -320,7 +321,7 @@ def settle(state, live, now, *, trial=True):
             watts = start_power(action, values, now) if is_start(action) else None
             if watts is not None and now-action["proxy_at"] <= reconcile_setting("start_verify_seconds"):
                 action["peak_watts"] = max(action.get("peak_watts") or 0, watts)
-                if action["peak_watts"] >= running_watts(room) and state.get("start_failures", {}).pop(room, None):
+                if action["peak_watts"] > running_watts(room) and state.get("start_failures", {}).pop(room, None):
                     audit("start_verified_by_power", room=room, command_at=action["sent_at"], watts=action["peak_watts"])
             for minute in (5, 15):
                 key = str(minute)
@@ -330,6 +331,23 @@ def settle(state, live, now, *, trial=True):
                         "power_age_s": round(values["adapter"]["from_power_s"]), "reported": list(signature),
                         "temperature_report_at": values.get("temperature_report_at"),
                         "power_report_at": values["adapter"].get("power_report_at")}
+    # Clear start_failures whenever an active run after the failure produces real running power,
+    # even if compressor spin-up occurred after start_verify_seconds (e.g. following a strengthen step).
+    for room, failure in list(state.get("start_failures", {}).items()):
+        values = live.get(room)
+        if not values:
+            continue
+        adapter = values["adapter"]
+        watts = numeric(adapter.get("power"))
+        age = numeric(adapter.get("from_power_s"))
+        if (adapter.get("mode") in ACTIVE and watts is not None and watts > running_watts(room)
+                and age is not None and 0 <= age <= POWER_REPORT_GAP_SECONDS):
+            report_at = adapter.get("power_report_at")
+            if report_at is None:
+                report_at = now - age
+            if report_at > failure.get("at", 0) and (adapter.get("last_mode_change") or 0) >= failure.get("at", 0):
+                state["start_failures"].pop(room, None)
+                audit("start_verified_by_power", room=room, command_at=failure.get("command_at"), watts=watts)
 
 
 def archive_actions(path, state, now):
@@ -451,6 +469,10 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
 
     def allocate(available, record, *, acquire_gentle=True):
         if TOPOLOGY is not None:
+            if POLICY.get("cascade_control", 0):
+                return cascade_control.coordinate(live, readings, available, state, now, ROOMS, connected,
+                                                  TOPOLOGY, inputs or {}, set(paused), record,
+                                                  policy=POLICY, control_ready=ready)
             return coordinate_zones(live, readings, available, state, now, ROOMS, connected,
                                     TOPOLOGY, inputs or {}, set(paused), record, control_ready=ready)
         return coordinate(live, readings, available, state, now, ROOMS, connected, trace=record,
@@ -578,10 +600,13 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
             if (zone is None or zone_name not in owners and not overdue or not zone["qualified"]
                     or zone["source_version"] != binding.get("source_version") or zone["target"] != binding.get("target")):
                 continue
-            initial = (learned_initial(room, mode, home_zone, state["closed_loop"], ROOMS[room]["soft_limits"][mode])
-                       if zone_name == home_zone["key"] else
-                       assistance_initial(mode, home_zone, ROOMS[room]["soft_limits"][mode],
-                                          resting=resting_setting(room, mode, home_zone, state["closed_loop"])))
+            if POLICY.get("cascade_control", 0):
+                initial = cascade_control.initial_setpoint(room, mode, home_zone, ROOMS[room]["soft_limits"][mode], POLICY)
+            else:
+                initial = (learned_initial(room, mode, home_zone, state["closed_loop"], ROOMS[room]["soft_limits"][mode])
+                           if zone_name == home_zone["key"] else
+                           assistance_initial(mode, home_zone, ROOMS[room]["soft_limits"][mode],
+                                              resting=resting_setting(room, mode, home_zone, state["closed_loop"])))
             target = home_zone["target"]
             trace["action_scopes"][room] = dict(binding, before_c=zone["measured"], at=zone["at"])
         else:
@@ -659,7 +684,7 @@ def display_progress(message, details, trace, selection=None):
         return
     control = {key: trace.get(key) for key in ("topology", "definition", "zones", "environment", "season", "need", "owner",
                                                "lead", "risks", "candidates", "rejections", "pending_rooms", "unmet", "handoff", "conflict", "yielding_blocks", "elected",
-                                               "zone_model", "home_response", "setpoint_offsets", "coast", "report_intervals")}
+                                               "zone_model", "home_response", "setpoint_offsets", "coast", "report_intervals", "co_owners", "cascade")}
     control.update(at=time(), selected=selection)
     publish(message, details, control=control)
 

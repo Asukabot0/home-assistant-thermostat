@@ -76,23 +76,51 @@ def final_gate(candidate, now, live, readings, connected, state, configurations,
             if not plan or plan["blocker"] != room or plan["phase"] != phase or plan["owner"] != trace["owner"]:
                 return "协调退出阶段不再有效"
         if stronger:
-            from zone_control import allows_assistance, exit_wait, opposing_allowed
-            if (plan and plan["phase"] != "serve" or exit_wait(room,value if kind=="mode" else mode,now,live,readings,state,policy)):
-                return "等待相反设备实测低耗和退出后反馈"
-            scope = trace["action_scopes"].get(room)
-            zone = trace["zones"].get(scope["zone"]) if scope else None
-            direction = value if kind == "mode" else mode
-            owners = {trace["owner"], *trace.get("co_owners", ())}
-            if (not zone or not zone["qualified"] or zone["paused"] or zone["direction"] != direction
-                    or scope["zone"] not in owners or room not in trace["feasible"].get(scope["zone"], ())):
-                return "区域需求或作用范围已变化"
-            if scope["zone"] != home and not allows_assistance(local, direction):
-                return "本区无已确认同向需求，暂停跨区加码"
-            modes = {unit: live[unit]["adapter"]["mode"] for unit in connected}
-            if any(m not in {direction, "off", "fan_only"} and not opposing_allowed(
-                    room, scope["zone"], unit, modes, trace["zones"], topology, trace.get("assisting", ()))
-                   for unit, m in modes.items() if unit != room):
-                return "等待相反输出有序退出"
+            from zone_control import DIRECTION, allows_assistance, exit_wait, opposing_allowed
+            if trace and trace.get("cascade") is not None:
+                from cascade_control import cascade_exit_wait, compatible_opposite
+                direction = value if kind == "mode" else mode
+                if cascade_exit_wait(room, direction, now, live, readings, state, topology, policy):
+                    return "等待相反设备实测低耗和退出后反馈"
+                scope = trace["action_scopes"].get(room)
+                owners = {trace["owner"], *trace.get("co_owners", ())}
+                if not scope or scope["zone"] != home:
+                    return "区域需求或作用范围已变化"
+                if home in trace.get("uncertain_zones", ()):
+                    return "区域受未确认指令影响，暂停加码"
+                if kind == "mode":
+                    if (not local["qualified"] or local["direction"] != direction
+                            or home not in owners or room not in trace["feasible"].get(home, ())):
+                        return "区域需求或作用范围已变化"
+                elif purpose != "reversal_initial":
+                    if (local.get("report_overdue")
+                            or not (local["qualified"] or local["recovery_active"])
+                            or DIRECTION[direction] * (local["target"] - local["measured"]) <= -TEMP_EPSILON):
+                        return "区域需求或作用范围已变化"
+                modes = {unit: live[unit]["adapter"]["mode"] for unit in connected}
+                if any(not compatible_opposite(room, direction, unit, m, topology)
+                       for unit, m in modes.items() if unit != room):
+                    return "等待相反输出有序退出"
+                own_critical = abs(local["target"] - local["measured"]) >= policy["comfort_band"] - TEMP_EPSILON
+                if not own_critical and any(r["reason"] == "peer_comfort_risk" for r in trace.get("risks", {}).get(room, ())):
+                    return "邻区存在舒适越界风险，暂缓加码"
+            else:
+                if (plan and plan["phase"] != "serve" or exit_wait(room,value if kind=="mode" else mode,now,live,readings,state,policy)):
+                    return "等待相反设备实测低耗和退出后反馈"
+                scope = trace["action_scopes"].get(room)
+                zone = trace["zones"].get(scope["zone"]) if scope else None
+                direction = value if kind == "mode" else mode
+                owners = {trace["owner"], *trace.get("co_owners", ())}
+                if (not zone or not zone["qualified"] or zone["paused"] or zone["direction"] != direction
+                        or scope["zone"] not in owners or room not in trace["feasible"].get(scope["zone"], ())):
+                    return "区域需求或作用范围已变化"
+                if scope["zone"] != home and not allows_assistance(local, direction):
+                    return "本区无已确认同向需求，暂停跨区加码"
+                modes = {unit: live[unit]["adapter"]["mode"] for unit in connected}
+                if any(m not in {direction, "off", "fan_only"} and not opposing_allowed(
+                        room, scope["zone"], unit, modes, trace["zones"], topology, trace.get("assisting", ()))
+                       for unit, m in modes.items() if unit != room):
+                    return "等待相反输出有序退出"
         if power_endpoint := shadow.get("live_power_endpoint"):
             if power_endpoint != feedback["adapter"].get("power_report_at"):
                 return "实时功率证据与当前末端不一致"

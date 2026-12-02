@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 UTC = timezone.utc
 BEIJING = ZoneInfo("Asia/Shanghai")
 MAX_POWER_GAP = 120
-SUMMARY_REVISION = 2
+SUMMARY_REVISION = 3
 AUDIT_FIELDS = "at event commit config_sha256 code_sha256 outcome assessment verification proposed final rooms command_at status error stack http observation_version observation_fingerprint"
 DECISION_FIELDS = "need normal_need lead gentle topology definition owner demand_order feasible zones environment output_evidence risks equipment action_scopes observations_after candidates rejections invalidated_initial unmet energy_scores recent_effects uncertain_zones handoff conflict yielding_blocks elected"
 ZONE_FIELDS = "primary primary_reading inputs constraints measured target at quality trend paused intent reason direction duration report_span reports qualified error evidence_from source_version source key recovery_active recovery_evidence settling_reports settling_span recovery_completed_at observation_definition response_trend"
@@ -25,18 +25,19 @@ ROOM_FIELDS = "room_c target_c mode_reported setpoint_reported power_w ready tem
 COMMAND_FIELDS = "room kind value before sent_at status purpose transaction target_at_send expected before_room_c before_watts before_mode_at followup physical_verified proxy_at relay_at http control peak_watts"
 SHADOW_FIELDS = "power_evidence_status observed_at power_report_at power_report_w watts low_power_cutoff reversal_low_cutoff low_power_seconds above_low_seconds above_high_seconds power_evidence measured target temperature_report_at temperature_source reported_mode from_setpoint source_fresh outdoor model model_at release_commit policy_revision learning_error"
 SAMPLE_FIELDS = "room tick measured desired reported adapter_mode watts outdoor temp_report quality"
-DECISION_FIELDS += " season zone_model home_response setpoint_offsets coast report_intervals co_owners assisting"
+DECISION_FIELDS += " season zone_model home_response setpoint_offsets coast report_intervals co_owners assisting cascade"
 ZONE_FIELDS += " fusion model_trend model_hold recent_trend report_overdue"
 MODEL_FIELDS = ("active ready ready_running used updates settled unscored running_settled sigma sigma_running mae running_mae coverage "
                 "ratio std trusted errors error failover estimated offset pairs model summary")
 NESTED = set((ZONE_FIELDS + " " + ROOM_FIELDS + " " + DECISION_FIELDS + " " + COMMAND_FIELDS + " " + MODEL_FIELDS +
-    " mode started_at off_at mode_started_at phase members ready_at id target zone source last_report bands threshold floor since seconds context low high above_low learning count delta uncertainty from to value report_span reports fresh interval_seconds watt_hours useful improvement thermal_delta start_c end_c ended_at covered_seconds weather_c served_zone last_increase own_command zone_report power_at deviation projected_adverse point influence temperature_report_at power_report_at room_age_s power_age_s reported watts room_c temperature_c definition before_c unit episode_count at code_sha256 config_sha256 step mode provenance local zone_reason time start finish enabled until reason virtual_mode context sensors limits centers_w edges_w counts samples span_minutes fit file function line status expires expected started last_power context_changed old new phases targets owner receiver blocker blocker_definition blocker_version selected_at handoff_at handoff_phase learning_version previous command_at retry_at hold_until rate bound spread typical slow 5 15").split())
+    " mode started_at off_at mode_started_at phase members ready_at id target zone source last_report bands threshold floor since seconds context low high above_low learning compressor count delta uncertainty from to value report_span reports fresh interval_seconds watt_hours useful improvement thermal_delta start_c end_c ended_at covered_seconds weather_c served_zone last_increase own_command zone_report power_at deviation projected_adverse point influence temperature_report_at power_report_at room_age_s power_age_s reported watts room_c temperature_c definition before_c unit episode_count at code_sha256 config_sha256 step mode provenance local zone_reason time start finish enabled until reason virtual_mode context sensors limits centers_w edges_w counts samples span_minutes fit file function line status expires expected started last_power context_changed old new phases targets owner receiver blocker blocker_definition blocker_version selected_at handoff_at handoff_phase learning_version previous command_at retry_at hold_until rate bound spread typical slow effort effective_error gap_lock idle_since compressor_running power_state fan_seconds high_seconds anchor 5 15").split())
 WORDS = re.compile(r"^[a-z][a-z0-9_]{0,55}$")
 HEXDIGEST = re.compile(r"^(?:[0-9a-f]{40}|[0-9a-f]{64})$")
 SAFE_CHINESE = re.compile(r"^[\u3400-\u9fff\s、，。；：﹕（）±°℃0-9.≤≥+−-]{1,100}$")
 STATIC_LABELS = {"heat", "cool", "auto", "off", "on", "fan_only", "dry", "proxy_echo", "unavailable", "unknown",
                  "TypeError", "AttributeError", "OperationalError", "IntegrityError", "HTTPError", "OSError", "TimeoutError",
-                 "ValueError", "KeyError", "DiskIOError", "True", "False", "model"}
+                 "ValueError", "KeyError", "DiskIOError", "True", "False", "model",
+                 "idle", "cruise", "boost", "fan", "compressor", "mmwave", "pir", "combined", "cascade", "legacy"}
 RECONCILE_AUDIT_FIELDS = "previous reported until count mode peak_watts retry_at hold_until watts"
 
 
@@ -151,13 +152,21 @@ class PublicSchema:
     def configuration(self, rooms, topology, policy):
         sources = {}
         for name, sensor in topology.get("sensors", {}).items():
-            sources[self.aliases[name]] = {"role": sensor["role"], "enabled": sensor.get("enabled", True),
-                  "source": self.aliases.get(sensor.get("entity", rooms.get(sensor.get("from_actuator"), {}).get("temperature"))),
-                  "max_age_seconds": sensor.get("max_age_seconds", 1200), "weight": sensor.get("weight", 1)}
-        zones = {self.aliases[k]: {"primary": self.aliases[v["primary"]], "sensors": [self.aliases[x] for x in v.get("sensors", ())],
-                "fusion": v.get("fusion", "primary"), "target": {name: (value if name=="celsius" else self.aliases.get(value))
-                    for name,value in v["target"].items() if name in {"actuator", "entity", "celsius"}},
-                "pause_input": self.aliases.get(v.get("pause_entity"))} for k,v in topology.get("zones", {}).items()}
+            entry = {"role": sensor["role"], "enabled": sensor.get("enabled", True),
+                     "source": self.aliases.get(sensor.get("entity", rooms.get(sensor.get("from_actuator"), {}).get("temperature"))),
+                     "max_age_seconds": sensor.get("max_age_seconds", 1200), "weight": sensor.get("weight", 1)}
+            if sensor.get("kind") is not None:
+                entry["kind"] = self.convert(sensor["kind"], "kind")
+            sources[self.aliases[name]] = entry
+        zones = {}
+        for k, v in topology.get("zones", {}).items():
+            z = {"primary": self.aliases[v["primary"]], "sensors": [self.aliases[x] for x in v.get("sensors", ())],
+                 "fusion": v.get("fusion", "primary"), "target": {name: (value if name=="celsius" else self.aliases.get(value))
+                     for name,value in v["target"].items() if name in {"actuator", "entity", "celsius"}},
+                 "pause_input": self.aliases.get(v.get("pause_entity"))}
+            if v.get("occupancy"):
+                z["occupancy"] = [self.aliases[x] for x in v["occupancy"] if x in self.aliases]
+            zones[self.aliases[k]] = z
         actuators = {self.aliases[k]: {"zone": self.aliases[v["zone"]], "influences": {self.aliases[z]: w for z,w in v["influences"].items()},
                      "priority": v.get("priority",0), "lock_group": self.aliases[v["lock_group"]]} for k,v in topology.get("actuators", {}).items()}
         return {"observation_version": self.convert(topology.get("observation_version"), "observation_version"), "schema": topology.get("schema"),
@@ -389,6 +398,32 @@ def independent_minutes(audit, topology, schema, versions=None):
     return sorted(frames.values(),key=lambda f:f["at"])
 
 
+def controller_minutes(audit, topology, schema, versions=None):
+    """Per-minute frames using the controller's active zone reading (fused when configured)."""
+    frames = {}
+    for row in audit:
+        if row.get("event") != "cycle" or not row.get("rooms"):
+            continue
+        values = {}
+        definition = (versions or {}).get(row.get("config_sha256"), topology)
+        reported_zones = row.get("assessment", {}).get("zones", {})
+        for alias, info in reported_zones.items():
+            if info.get("quality") == "fresh" and info.get("measured") is not None and info.get("target") is not None:
+                values[alias] = {"temperature": info["measured"], "target": info["target"], "report_at": info.get("at"),
+                                 "source": info.get("source"), "paused": info.get("paused")}
+        if not reported_zones:
+            for zone, spec in definition.get("zones", {}).items():
+                unit = definition["sensors"][spec["primary"]].get("from_actuator")
+                legacy = row["rooms"].get(schema.aliases.get(unit), {})
+                if legacy.get("room_c") is not None and legacy.get("target_c") is not None and legacy.get("temperature_age_s", 1e9) <= 1200:
+                    values[schema.aliases[zone]] = {"temperature": legacy["room_c"], "target": legacy["target_c"],
+                                    "report_at": legacy.get("temperature_report_at"), "source": schema.aliases[spec["primary"]]}
+        minute = int(row["at"])//60*60
+        frames[minute, row.get("commit"), row.get("config_sha256")] = {"tick": minute, "at": row["at"], "zones": values,
+                          "commit": row.get("commit"), "config_sha256": row.get("config_sha256")}
+    return sorted(frames.values(), key=lambda f: f["at"])
+
+
 def reports(frames, schema, audit=()):
     unique = {}
     for frame in frames:
@@ -466,12 +501,21 @@ def power_ranges(reports, start, end):
     return result
 
 
-def summarize(frames, power, meter_by_unit, zones, commands, audit, start, end, band):
+def summarize(frames, power, meter_by_unit, zones, commands, audit, start, end, band, *, controller_frames=None):
     expected = end-start
     real_frames = list({f["tick"]: f for f in frames if start <= f["at"] < end}.values())
     complete = [f for f in real_frames if zones and all(z in f["zones"] for z in zones)]
     simultaneous = {str(limit): (100*sum(all(abs(f["zones"][z]["temperature"]-f["zones"][z]["target"])<=limit+1e-6 for z in zones)
                                   for f in complete)/len(complete) if complete else None) for limit in (band, 0.5, 0.7)}
+    controller_block = {}
+    if controller_frames is not None:
+        ctrl_frames = list({f["tick"]: f for f in controller_frames if start <= f["at"] < end}.values())
+        ctrl_complete = [f for f in ctrl_frames if zones and all(z in f["zones"] for z in zones)]
+        ctrl_simultaneous = {str(limit): (100*sum(all(abs(f["zones"][z]["temperature"]-f["zones"][z]["target"])<=limit+1e-6 for z in zones)
+                                      for f in ctrl_complete)/len(ctrl_complete) if ctrl_complete else None) for limit in (band, 0.5, 0.7)}
+        controller_block = {"controller_zones": {z: temp_stats(ctrl_frames, z, band) for z in zones},
+                            "controller_joint_temperature_minutes": len(ctrl_complete),
+                            "controller_joint_temperature_pct": ctrl_simultaneous}
     ranges = {unit: power_ranges([row for row in power if row["source"]==source], start,end) for unit,source in meter_by_unit.items()}
     meters = {}
     edge_events = defaultdict(list)
@@ -523,6 +567,7 @@ def summarize(frames, power, meter_by_unit, zones, commands, audit, start, end, 
     error_counts = Counter(r["event"] for r in audit if start<=r["at"]<end and r["event"].endswith("error"))
     return {"duration_seconds":expected, "zones":{z:temp_stats(real_frames,z,band) for z in zones},
             "joint_temperature_minutes":len(complete), "joint_temperature_pct":simultaneous,
+            **controller_block,
             "minute_coverage": {"observed":len(real_frames),"expected_seconds":expected,
                                "missing":gaps((f["at"] for f in real_frames),start,end,60)},
             "metered":meters, "joint_kwh":total/3600000 if coverage else None,"joint_coverage_pct":100*coverage/expected,
@@ -536,7 +581,7 @@ def summarize(frames, power, meter_by_unit, zones, commands, audit, start, end, 
                     "partial" if observed_audit else "unknown", "missing":controller_gaps}}
 
 
-def release_groups(audit, frames, power, meter_by_unit, zones, commands, start, end, band, specs=None):
+def release_groups(audit, frames, power, meter_by_unit, zones, commands, start, end, band, specs=None, *, controller_frames=None):
     version = None
     points = [(start, None)]
     for row in audit:
@@ -559,7 +604,7 @@ def release_groups(audit, frames, power, meter_by_unit, zones, commands, start, 
         limits=sites["policy"].get("tracking_band",band) if sites else band
         meters={unit:bind["power"] for unit,bind in sites["bindings"].items()} if sites else meter_by_unit
         results.append({"start":a,"end":b,"version":v,"configuration_status":"known" if sites else "unknown",
-                        "statistics":summarize(frames,power,meters,refs,commands,audit,a,b,limits)})
+                        "statistics":summarize(frames,power,meters,refs,commands,audit,a,b,limits,controller_frames=controller_frames)})
     return results
 
 
@@ -925,6 +970,7 @@ def collect(root, start, end, runtime, key, *, previous_archive=None, neural_sha
     chunks, database_marks = read_databases(root,audit_floor,end,rooms,topology,schema,previous=stored.values())
     marks.update(database_marks)
     frames = independent_minutes(raw_audit,topology,schema,definitions)
+    ctrl_frames = controller_minutes(raw_audit,topology,schema,definitions)
     zones = [schema.aliases[k] for k in topology.get("zones",{})]
     if not zones:
         zones = sorted({zone for f in frames for zone in f["zones"]})
@@ -967,11 +1013,11 @@ def collect(root, start, end, runtime, key, *, previous_archive=None, neural_sha
     band = policy.get("tracking_band",0.3)
     first_event = min((r["at"] for r in raw_audit if r.get("event")!="startup"),default=start)
     available = max(audit_floor,min(start,first_event))
-    summary = {"window":summarize(frames,power,meters,zones,commands,raw_audit,start,end,band),
-               "by_version":release_groups(raw_audit,frames,power,meters,zones,commands,start,end,band,versions),
+    summary = {"window":summarize(frames,power,meters,zones,commands,raw_audit,start,end,band,controller_frames=ctrl_frames),
+               "by_version":release_groups(raw_audit,frames,power,meters,zones,commands,start,end,band,versions,controller_frames=ctrl_frames),
                "rolling_24h":{"actual_from":available,"end":end,"elapsed_seconds":end-available,
-                 "by_version":release_groups(raw_audit,frames,power,meters,zones,commands,available,end,band,versions)}}
-    summary["rolling_24h"]["overall"] = summarize(frames,power,meters,zones,commands,raw_audit,available,end,band)
+                 "by_version":release_groups(raw_audit,frames,power,meters,zones,commands,available,end,band,versions,controller_frames=ctrl_frames)}}
+    summary["rolling_24h"]["overall"] = summarize(frames,power,meters,zones,commands,raw_audit,available,end,band,controller_frames=ctrl_frames)
     for totals, periods in ((summary["window"],summary["by_version"]),
                             (summary["rolling_24h"]["overall"],summary["rolling_24h"]["by_version"])):
         reconciled = sum((Counter(row["statistics"]["controller_errors"]) for row in periods), Counter())

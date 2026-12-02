@@ -34,9 +34,16 @@ def configure(definition, rooms):
     sources = {}
     for key, sensor in sensors.items():
         role = sensor["role"]
-        if role not in {"primary", "auxiliary", "constraint", "environment"}:
+        if role not in {"primary", "auxiliary", "constraint", "environment", "occupancy"}:
             raise ValueError("Unknown sensor role")
         if sensor.get("enabled", True):
+            if role == "occupancy":
+                if "entity" not in sensor or "from_actuator" in sensor:
+                    raise ValueError("Occupancy sensors must reference an HA entity")
+                if sensor.get("kind") is not None and sensor["kind"] not in {"mmwave", "pir", "combined"}:
+                    raise ValueError("Unknown occupancy sensor kind")
+                sources[key] = sensor["entity"]
+                continue
             selector = set(sensor) & {"from_actuator", "entity"}
             if len(selector) != 1 or ("from_actuator" in selector and sensor["from_actuator"] not in rooms):
                 raise ValueError("Invalid enabled sensor source")
@@ -57,6 +64,10 @@ def configure(definition, rooms):
                 or any(sensors[item]["role"] not in {"auxiliary", "constraint"} for item in extras)
                 or zone.get("fusion", "primary") not in {"primary", "weighted", "estimated"}):
             raise ValueError("Invalid zone sensor roles or fusion")
+        occupancy = zone.get("occupancy", ())
+        if (len(set(occupancy)) != len(occupancy)
+                or any(item not in sensors or sensors[item]["role"] != "occupancy" for item in occupancy)):
+            raise ValueError("Invalid zone occupancy sensors")
         target = zone["target"]
         if (len(set(target) & {"actuator", "entity", "celsius"}) != 1
                 or ("actuator" in target and target["actuator"] not in rooms)
@@ -114,7 +125,8 @@ def safe_state(request, entity):
 def extra_inputs(request, topology):
     if topology is None:
         return {}
-    entities = {s["entity"] for s in topology["sensors"].values() if s.get("enabled", True) and "entity" in s}
+    entities = {s["entity"] for s in topology["sensors"].values()
+                if s.get("enabled", True) and "entity" in s and s["role"] != "occupancy"}
     entities.update(z["target"]["entity"] for z in topology["zones"].values() if "entity" in z["target"])
     entities.update(z["pause_entity"] for z in topology["zones"].values() if z.get("pause_entity"))
     return {entity: safe_state(request, entity) for entity in sorted(entities)}

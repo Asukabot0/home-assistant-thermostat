@@ -143,6 +143,7 @@ def room_advice(room, fixed_mode="heat", *, offsets=None, mode_changed_at=None, 
             "reversal_beep_at": reversal_beep.at if reversal_beep is not None else None,
             "low_power_cutoff": value.get("low_power_cutoff"), "low_power_seconds": low_seconds,
             "reversal_low_cutoff": value.get("reversal_low_cutoff"),
+            "compressor_cutoff": value.get("compressor_cutoff"),
             "power_evidence": value.get("power_evidence"), "ledger_reports": [tuple(r) for r in ledger_reports],
             "model_at": value.get("model_at"),
             "above_low_seconds": value.get("above_low_seconds", 0), "edges": edges}

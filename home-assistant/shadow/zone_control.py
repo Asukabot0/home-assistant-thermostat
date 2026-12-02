@@ -287,7 +287,7 @@ def interval_power(shadow, start, end):
 
 def observations(topology, live, inputs, state, actions, paused, now, policy=POLICY, *, readings=None):
     by_sensor = {key: sensor_reading(s, live, inputs, now) for key, s in topology["sensors"].items()
-                 if s.get("enabled", True)}
+                 if s.get("enabled", True) and s.get("role") != "occupancy"}
     environment = {k: v for k, v in by_sensor.items() if topology["sensors"][k]["role"] == "environment"}
     targets = [zone_target(zone, live, inputs) for zone in topology["zones"].values()]
     _, bands = season(environment, targets, state, now, policy)
