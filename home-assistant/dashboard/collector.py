@@ -129,6 +129,19 @@ ACTUATOR_STATUS_LABELS = {
     "exit_idle_hold": "最弱设温下长时间无运行功率，停机",
     "wait_output_after_command": "上次加码后尚未出现运行功率，暂不继续加码",
     "verify_previous_yielding_action": "核验前一次交接减载反馈",
+    "cascade_start": "单房串级 · 偏差确认，准备启机",
+    "cascade_ignite": "单房串级 · 仅送风未起压，步进点火",
+    "cascade_modulate": "单房串级 · 功率高于巡航带，退档降频",
+    "cascade_boost": "单房串级 · 大偏差低出力，加码提速",
+    "cascade_cruise_hold": "单房串级 · 低频巡航稳温中",
+    "cascade_boost_hold": "单房串级 · 中高出力恢复中",
+    "cascade_idle_ease": "单房串级 · 接近或越过目标，温和退档",
+    "cascade_idle_hold": "单房串级 · 目标附近低耗保持",
+    "cascade_idle_off": "单房串级 · 长时间仅送风无需求，停机",
+    "cascade_overrun_off": "单房串级 · 越过理想带，停机保护",
+    "cascade_gap_hold": "单房串级 · 1℃ 档位夹缝防震荡保持",
+    "cascade_peer_ease": "单房串级 · 邻区舒适风险，退档减载",
+    "cascade_peer_veto_off": "单房串级 · 邻区舒适风险，停机让出",
 }
 
 PURPOSE_LABELS = {
@@ -138,6 +151,11 @@ PURPOSE_LABELS = {
     "hold_easing": "到温后退到最弱设温保持运行",
     "energy_start": "按需启机",
     "energy_off": "保护 / 退载停机",
+    "cascade_ignite": "串级功率内环 · 点火加码",
+    "cascade_modulate": "串级功率内环 · 降频进巡航",
+    "cascade_boost": "串级功率内环 · 大偏差提速",
+    "cascade_idle_ease": "串级外环 · 到温温和退档",
+    "cascade_peer_ease": "串级协调 · 邻区风险减载",
     "handoff_reduce": "双向交接 · 对侧减载",
     "handoff_off": "双向交接 · 对侧停机",
     "reversal_initial": "启机后补发初始设温",
@@ -717,8 +735,9 @@ def _build_zone_states(
     trackers = closed_loop.get("trackers") if isinstance(closed_loop.get("trackers"), dict) else {}
     intervals = closed_loop.get("report_interval") if isinstance(closed_loop.get("report_interval"), dict) else {}
 
-    dwell_req = float(policy.get("tracking_dwell_seconds", 1200))
-    span_req = float(policy.get("tracking_report_span_seconds", 600))
+    cascade_active = bool(policy.get("cascade_control", 0))
+    dwell_req = float(policy.get("cascade_start_dwell_seconds", 600) if cascade_active else policy.get("tracking_dwell_seconds", 1200))
+    span_req = float(policy.get("cascade_start_span_seconds", 300) if cascade_active else policy.get("tracking_report_span_seconds", 600))
     settle_req = float(policy.get("recovery_settle_seconds", 600))
 
     zone_order = list(zones_raw.keys())
