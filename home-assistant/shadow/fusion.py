@@ -6,10 +6,12 @@ from math import inf
 
 
 FUSED = {"weighted", "estimated"}
-FUSION_DEFAULTS = {"fusion_offset_min_pairs": 6, "fusion_hold_seconds": 7200, "fusion_failover_seconds": 3600}
+FUSION_DEFAULTS = {"fusion_offset_min_pairs": 6, "fusion_hold_seconds": 7200, "fusion_failover_seconds": 3600,
+                   "fusion_local_hold_seconds": 1800}
 OFFSET_ALPHA = 0.1
 OFFSET_STEP_LIMIT_C = 1.0
 PAIR_SECONDS = 900
+MAX_LOCAL_OFFSET_C = 3.0
 
 
 def setting(policy, key):
@@ -39,11 +41,22 @@ def learn_offsets(zone, topology, by_sensor, memory):
             row = memory[key] = {"definition": definition, "pairs": 0}
         if primary["quality"] != "fresh" or reading["quality"] != "fresh":
             continue
+        difference = reading["value"]-primary["value"]
+        # Track the most recent fresh difference so a short stale gap continues smoothly
+        # even when diurnal drift moves the sensor away from the slower EMA offset.
+        prev_anchor = row.get("anchor")
+        if prev_anchor is not None:
+            prev_diff = prev_anchor["aux"]-prev_anchor["primary"]
+            bounded = prev_diff+max(-OFFSET_STEP_LIMIT_C, min(OFFSET_STEP_LIMIT_C, difference-prev_diff))
+            local_diff = max(-MAX_LOCAL_OFFSET_C, min(MAX_LOCAL_OFFSET_C, bounded))
+        else:
+            local_diff = max(-MAX_LOCAL_OFFSET_C, min(MAX_LOCAL_OFFSET_C, difference))
+        row["anchor"] = {"aux": round(primary["value"]+local_diff, 4), "primary": primary["value"],
+                         "at": max(reading["at"], primary["at"])}
         stamps = [reading["at"], primary["at"]]
         previous = row.get("paired") or [-inf, -inf]
         if abs(stamps[0]-stamps[1]) > PAIR_SECONDS or stamps[0] <= previous[0] or stamps[1] <= previous[1]:
             continue
-        difference = reading["value"]-primary["value"]
         if row["pairs"]:
             alpha = max(OFFSET_ALPHA, 1/(row["pairs"]+1))
             step = max(-OFFSET_STEP_LIMIT_C, min(OFFSET_STEP_LIMIT_C, difference-row["offset"]))
@@ -51,6 +64,22 @@ def learn_offsets(zone, topology, by_sensor, memory):
         else:
             row["offset"] = round(difference, 4)
         row.update(pairs=row["pairs"]+1, paired=stamps, at=max(stamps))
+
+
+def effective_offset(row, now, policy):
+    """Hold the latest fresh difference during short stale gaps, blending toward EMA over longer outages."""
+    ema = row["offset"]
+    anchor = row.get("anchor")
+    if anchor is None:
+        return ema
+    local_diff = max(-MAX_LOCAL_OFFSET_C, min(MAX_LOCAL_OFFSET_C, anchor["aux"]-anchor["primary"]))
+    local_hold = setting(policy, "fusion_local_hold_seconds")
+    total_hold = setting(policy, "fusion_hold_seconds")
+    stale_age = max(0.0, now-anchor["at"])
+    if stale_age <= local_hold or total_hold <= local_hold:
+        return local_diff
+    blend = min(1.0, (stale_age-local_hold)/(total_hold-local_hold))
+    return local_diff+blend*(ema-local_diff)
 
 
 def fuse(zone, topology, by_sensor, memory, now, policy):
@@ -108,7 +137,7 @@ def fuse(zone, topology, by_sensor, memory, now, policy):
             parts.append((fresh[key]["value"], weight))
             detail["sensors"][key]["estimated"] = False
         elif learned(key):
-            parts.append((anchor+memory[key]["offset"], weight))
+            parts.append((anchor+effective_offset(memory[key], now, policy), weight))
             detail["sensors"][key]["estimated"] = True
     ref["value"] = sum(value*weight for value, weight in parts)/sum(weight for _, weight in parts)
     if fusion == "estimated" and primary["quality"] == "fresh" and fresh:
