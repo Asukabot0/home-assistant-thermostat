@@ -107,13 +107,65 @@ class CascadeControlTests(unittest.TestCase):
 
     def test_high_power_modulates_into_cruise_within_three_minutes(self):
         self.scene(bed=("off", 25, 24.0, 1), lounge=("cool", 25, 24.4, 780), study=("off", 25, 24.0, 1))
-        # 24.4 C -> effort == "cruise", power 780 W > cruise_max (260 W) -> steps 25 -> 26 promptly.
+        # First reading at 780 W starts the high-power persistence timer and does not modulate immediately.
+        state = self.run_cycle(bed=24.0, lounge=24.4, study=24.0, powers={"living": 780})
+        self.assertEqual(state["commands"], [])
+        self.assertEqual(self.status("living"), "observe_local_response")
+        # Sustained > 260 W for >= 180 s -> steps 25 -> 26 promptly.
         state = self.run_cycle(200, bed=24.0, lounge=24.4, study=24.0, powers={"living": 780})
         self.assertEqual(self.commands(state), [("living", "cascade_modulate", 26)])
         # Once settled to 97 W low-frequency cruise, holds steady.
         state = self.run_cycle(200, bed=24.0, lounge=24.2, study=24.0, powers={"living": 97})
         self.assertEqual(len(state["commands"]), 1)
         self.assertEqual(self.status("living"), "cascade_cruise_hold")
+
+    def test_mid_run_brief_high_power_spike_does_not_modulate(self):
+        self.scene(bed=("off", 25, 24.0, 1), lounge=("cool", 25, 24.4, 140), study=("off", 25, 24.0, 1))
+        self.h.live["living"]["adapter"]["last_mode_change"] = self.h.now - 3600
+        # Steady cruise at 140 W.
+        self.run_cycle(bed=24.0, lounge=24.4, study=24.0, powers={"living": 140})
+        # Power jumps 140 W -> 780 W: first reading must NOT modulate immediately!
+        state = self.run_cycle(60, bed=24.0, lounge=24.4, study=24.0, powers={"living": 780})
+        self.assertEqual(state["commands"], [])
+        self.assertEqual(self.status("living"), "observe_local_response")
+        # Still 780 W at +120 s (< 180 s) -> still waits.
+        state = self.run_cycle(120, bed=24.0, lounge=24.4, study=24.0, powers={"living": 780})
+        self.assertEqual(state["commands"], [])
+        # Brief spike ends back at 140 W -> timer resets, zero modulation.
+        state = self.run_cycle(60, bed=24.0, lounge=24.4, study=24.0, powers={"living": 140})
+        self.assertEqual(state["commands"], [])
+        self.assertEqual(self.status("living"), "cascade_cruise_hold")
+        # Sustained 780 W starting fresh at next cycle -> waits full 180 s before modulating.
+        self.run_cycle(60, bed=24.0, lounge=24.4, study=24.0, powers={"living": 780})
+        state = self.run_cycle(120, bed=24.0, lounge=24.4, study=24.0, powers={"living": 780})
+        self.assertEqual(state["commands"], [])
+        state = self.run_cycle(60, bed=24.0, lounge=24.4, study=24.0, powers={"living": 780})
+        self.assertEqual(self.commands(state), [("living", "cascade_modulate", 26)])
+
+    def test_mid_run_heating_defrost_power_dip_does_not_ignite(self):
+        self.scene(bed=("heat", 22, 23.4, 250), lounge=("off", 25, 24.0, 1), study=("off", 25, 24.0, 1))
+        self.h.live["bedroom"]["adapter"]["last_mode_change"] = self.h.now - 3600
+        # Establish qualified heat demand while running steadily at 250 W (> boost_min 240 W).
+        self.run_cycle(bed=23.4, lounge=24.0, study=24.0, powers={"bedroom": 250})
+        self.run_cycle(60, bed=23.4, lounge=24.0, study=24.0, powers={"bedroom": 250})
+        self.run_cycle(360, bed=23.4, lounge=24.0, study=24.0, powers={"bedroom": 250})
+        self.assertEqual(self.h.calls, [])
+        # Defrost dip: power drops 250 W -> 30 W. First low-power reading MUST NOT ignite!
+        state = self.run_cycle(60, bed=23.4, lounge=24.0, study=24.0, powers={"bedroom": 30})
+        self.assertEqual(state["commands"], [])
+        self.assertEqual(self.status("bedroom"), "wait_output_after_command")
+        # Still 30 W after 360 s (< 480 s heat ignite wait) -> still waits!
+        state = self.run_cycle(360, bed=23.4, lounge=24.0, study=24.0, powers={"bedroom": 30})
+        self.assertEqual(state["commands"], [])
+        # Defrost finishes, power returns to 250 W -> fan timer clears, zero ignite sent!
+        state = self.run_cycle(60, bed=23.4, lounge=24.0, study=24.0, powers={"bedroom": 250})
+        self.assertEqual(state["commands"], [])
+        # A genuine sustained drop to 30 W for >= 480 s triggers cascade_ignite 22 -> 23.
+        self.run_cycle(60, bed=23.4, lounge=24.0, study=24.0, powers={"bedroom": 30})
+        state = self.run_cycle(420, bed=23.4, lounge=24.0, study=24.0, powers={"bedroom": 30})
+        self.assertEqual(state["commands"], [])
+        state = self.run_cycle(60, bed=23.4, lounge=24.0, study=24.0, powers={"bedroom": 30})
+        self.assertEqual(self.commands(state), [("bedroom", "cascade_ignite", 23)])
 
     def test_integer_gap_lock_prevents_setpoint_oscillation(self):
         self.scene(bed=("off", 25, 24.0, 1), lounge=("cool", 25, 24.35, 520), study=("off", 25, 24.0, 1))
@@ -164,8 +216,8 @@ class CascadeControlTests(unittest.TestCase):
         state = self.run_cycle(340, bed=23.4, lounge=24.0, study=24.0, powers={"bedroom": 30})
         self.assertEqual(state["commands"], [])
         self.assertEqual(self.status("bedroom"), "wait_output_after_command")
-        # Past 480 s -> ignites 22 -> 23.
-        state = self.run_cycle(120, bed=23.4, lounge=24.0, study=24.0, powers={"bedroom": 30})
+        # Past 480 s of continuous low power after last_mode_change -> ignites 22 -> 23.
+        state = self.run_cycle(180, bed=23.4, lounge=24.0, study=24.0, powers={"bedroom": 30})
         self.assertEqual(self.commands(state), [("bedroom", "cascade_ignite", 23)])
 
     def test_boost_strengthens_low_power_only_after_new_temperature_report(self):
@@ -230,12 +282,46 @@ class CascadeControlTests(unittest.TestCase):
             "living": {"count": 2, "at": t_fail, "mode": "cool", "command_at": t_fail - 300,
                        "peak_watts": 1.0, "retry_at": t_fail + 900},
         })
-        # Still 8 W fan-only -> failure count remains.
-        state = self.run_cycle(60, bed=24.0, lounge=24.5, study=24.0, powers={"living": 8})
+        # Power rises 8 W -> 35 W (above old 30 W floor, still <= 45 W compressor threshold -> fan):
+        # MUST NOT clear start_failures!
+        state = self.run_cycle(60, bed=24.0, lounge=24.5, study=24.0, powers={"living": 35})
         self.assertIn("living", state["start_failures"])
-        # Later strengthens and hits 550 W (> 900 s after start!) -> settle() clears start_failures.
-        state = self.run_cycle(60, bed=24.0, lounge=24.5, study=24.0, powers={"living": 550})
+        self.assertEqual(self.trace()["cascade"]["living"]["power_state"], "fan")
+        # Power reaches 46 W (> 45 W compressor threshold) -> settle() clears start_failures.
+        state = self.run_cycle(60, bed=24.0, lounge=24.5, study=24.0, powers={"living": 46})
         self.assertNotIn("living", state["start_failures"])
+
+        # Per-room compressor_min_watts override (60 W) governs both delayed clearing and cascade power state.
+        self.rooms["living"]["compressor_min_watts"] = 60
+        t_fail2 = self.h.now - 2000
+        self.h.live["living"]["adapter"]["last_mode_change"] = t_fail2 + 900
+        self.h.update_state(start_failures={
+            "living": {"count": 1, "at": t_fail2, "mode": "cool", "command_at": t_fail2 - 300,
+                       "peak_watts": 1.0, "retry_at": t_fail2 + 900},
+        })
+        state = self.run_cycle(60, bed=24.0, lounge=24.5, study=24.0, powers={"living": 55})
+        self.assertIn("living", state["start_failures"])
+        self.assertEqual(self.trace()["cascade"]["living"]["power_state"], "fan")
+        state = self.run_cycle(60, bed=24.0, lounge=24.5, study=24.0, powers={"living": 65})
+        self.assertNotIn("living", state["start_failures"])
+
+        # Initial start verification & failed-start detection also share the 60 W per-room compressor threshold:
+        # reverting to off after a peak of 55 W (<= 60 W) is classified as start_unverified, not external_override.
+        self.h.now += 60
+        sent = self.h.now - 360
+        self.h.update_state(
+            baselines={**state["baselines"], "living": ["cool", 25, "auto"]},
+            commands=[{
+                "room": "living", "kind": "mode", "value": "cool", "before": ["off", 25, "auto"],
+                "sent_at": sent, "proxy_at": sent, "status": "proxy_echo", "purpose": "energy_start",
+                "expected": ["cool"], "peak_watts": 55.0, "followup": {}, "physical_verified": False,
+            }],
+        )
+        self.h.live["living"]["signature"] = ("off", None, "auto", "auto", 24, "标准", False)
+        self.h.live["living"]["adapter"].update(mode="off", setpoint=None, power=1, last_mode_change=self.h.now - 10)
+        state = self.run_cycle(20, bed=24.0, lounge=24.0, study=24.0, powers={"living": 1})
+        self.assertEqual(state["start_failures"]["living"]["count"], 1)
+        self.assertNotIn("living", state.get("external_overrides", {}))
 
         # Expired entry older than 24 h is proactively removed in yielded().
         self.h.update_state(start_failures={

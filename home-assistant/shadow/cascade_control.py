@@ -19,7 +19,7 @@ from fusion import fuse
 from house_policy import ACTIVE, POLICY, TEMP_EPSILON
 from model import automatic_setpoint, increases_output, numeric, setpoint_bounds
 from pilot_gate import credible_output, current_power_evidence
-from service import compressor_cutoff
+from service import POWER_REPORT_GAP_SECONDS, compressor_cutoff
 from topology import fingerprint, sensor_reading, zone_target
 import zone_model
 from zone_control import (
@@ -123,12 +123,53 @@ def initial_setpoint(room, mode, home_zone, limits, policy=POLICY):
 
 
 def compressor_threshold(room_config, shadow, policy):
-    band = ((shadow or {}).get("power_evidence") or {}).get("bands", {}).get("compressor") or {}
-    if band.get("threshold") is not None:
-        return band["threshold"]
-    if (shadow or {}).get("compressor_cutoff") is not None:
-        return shadow["compressor_cutoff"]
     return compressor_cutoff(room_config, policy)
+
+
+def update_power_timers(mem, mode, report_at, last_mode_change, watts, comp_min, cruise_max, live_reports):
+    """Track continuous non-compressor and above-cruise power durations from actual threshold crossings."""
+    if mode not in ACTIVE or report_at is None or watts is None:
+        for key in ("fan_since", "fan_mode", "high_since", "high_mode"):
+            mem.pop(key, None)
+        return 0.0, 0.0
+
+    def contiguous_since(since, predicate):
+        if not live_reports:
+            return since
+        ordered = [p for p in live_reports if p[0] <= report_at]
+        if not ordered or ordered[-1][0] != report_at:
+            return since
+        start = None
+        for stamp, value in reversed(ordered):
+            if (stamp < last_mode_change or value is None or not predicate(value)
+                    or (start is not None and start - stamp > POWER_REPORT_GAP_SECONDS)):
+                break
+            start = stamp
+        return report_at if start is None else max(since, start)
+
+    if watts <= comp_min:
+        mem.pop("high_since", None)
+        mem.pop("high_mode", None)
+        if mem.get("fan_mode") != mode or mem.get("fan_since") is None or mem["fan_since"] < last_mode_change:
+            mem["fan_since"] = report_at
+            mem["fan_mode"] = mode
+        else:
+            mem["fan_since"] = contiguous_since(mem["fan_since"], lambda w: w <= comp_min)
+        return max(0.0, report_at - mem["fan_since"]), 0.0
+
+    mem.pop("fan_since", None)
+    mem.pop("fan_mode", None)
+    if watts > cruise_max:
+        if mem.get("high_mode") != mode or mem.get("high_since") is None or mem["high_since"] < last_mode_change:
+            mem["high_since"] = report_at
+            mem["high_mode"] = mode
+        else:
+            mem["high_since"] = contiguous_since(mem["high_since"], lambda w: w > cruise_max)
+        return 0.0, max(0.0, report_at - mem["high_since"])
+
+    mem.pop("high_since", None)
+    mem.pop("high_mode", None)
+    return 0.0, 0.0
 
 
 def track_zone(row, observation, target, slope, estimate, paused, now, policy):
@@ -516,8 +557,17 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                        "compressor" if comp_running else "fan")
 
         mem = cascade_mem.setdefault(room, {})
-        if comp_running and power.get("last_report") is not None:
-            mem["last_compressor_at"] = power["last_report"]
+        report_at = power.get("last_report") if fresh_power else None
+        if report_at is None and fresh_power:
+            report_at = adapter.get("power_report_at")
+            if report_at is None and adapter.get("from_power_s") is not None:
+                report_at = now - adapter["from_power_s"]
+        fan_elapsed, high_elapsed = update_power_timers(
+            mem, mode, report_at, adapter["last_mode_change"], watts, comp_min, cruise_max,
+            row.get("live_power_reports"),
+        )
+        if comp_running and report_at is not None:
+            mem["last_compressor_at"] = report_at
             mem["last_compressor_mode"] = mode
 
         # Detect 1-degree integer-step gap: weakening from >cruise_max directly into compressor-off.
@@ -582,6 +632,8 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
             "effective_error": round(eff_deficit, 3),
             "power_state": power_state,
             "compressor_running": comp_running,
+            "fan_seconds": round(fan_elapsed, 1),
+            "high_seconds": round(high_elapsed, 1),
             "idle_since": round(idle_since, 1),
             "gap_lock": bool(gap_lock),
         }
@@ -673,7 +725,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
 
         if effort == "cruise":
             if comp_running and (watts or 0) > cruise_max and setting_val != weakest:
-                if since_own >= modulate_wait and since_mode >= 120:
+                if high_elapsed >= modulate_wait and since_own >= modulate_wait and since_mode >= 120:
                     weaker = automatic_setpoint(setting_val, -direction, configurations[room]["soft_limits"][mode])
                     if weaker is not None:
                         candidates.append((1, rank, room, "temperature", weaker, "cascade_modulate"))
@@ -691,7 +743,8 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 elif (gap_lock and setting_val == gap_lock["weak"]
                       and deficit < policy["ideal_band"] - TEMP_EPSILON):
                     reasons[room] = "cascade_gap_hold"
-                elif since_own >= ignite_wait and since_mode >= ignite_wait and deficit > 0.15 - TEMP_EPSILON:
+                elif (fan_elapsed >= ignite_wait and since_own >= ignite_wait
+                      and since_mode >= ignite_wait and deficit > 0.15 - TEMP_EPSILON):
                     stronger = automatic_setpoint(setting_val, direction, configurations[room]["soft_limits"][mode])
                     if stronger is not None:
                         candidates.append((3, rank, room, "temperature", stronger, "cascade_ignite"))
@@ -712,7 +765,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 reasons[room] = "wait_opposite_or_observation"
             elif local_zone["report_overdue"]:
                 reasons[room] = "wait_overdue_report"
-            elif since_own >= ignite_wait and since_mode >= ignite_wait:
+            elif fan_elapsed >= ignite_wait and since_own >= ignite_wait and since_mode >= ignite_wait:
                 stronger = automatic_setpoint(setting_val, direction, configurations[room]["soft_limits"][mode])
                 if stronger is not None:
                     candidates.append((3, rank, room, "temperature", stronger, "cascade_ignite"))

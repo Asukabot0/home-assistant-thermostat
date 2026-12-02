@@ -21,7 +21,7 @@ from house_policy import ACTIVE, INDEPENDENT, POLICY
 from heating_pilot import DATA_DIR, ha_client, publish
 from model import increases_output, numeric
 from pilot_gate import ROOMS, matching_feedback, room_advice, room_feedback
-from service import CONFIG, POWER_REPORT_GAP_SECONDS, encode, local
+from service import CONFIG, POWER_REPORT_GAP_SECONDS, compressor_cutoff, encode, local
 from live_evidence import attach as attach_power
 from topology import extra_inputs, read_topology
 import cascade_control
@@ -150,10 +150,7 @@ def put_state(path, state):
 
 
 def running_watts(room):
-    reference = ROOMS[room].get("verified_off_power")
-    matched = isinstance(reference, dict) and reference.get("entity") == ROOMS[room]["power"]
-    ceiling = numeric(reference.get("ceiling_w")) if matched else None
-    return max(RUNNING_WATTS_FLOOR, 2*ceiling) if ceiling is not None and ceiling > 0 else RUNNING_WATTS_FLOOR
+    return compressor_cutoff(ROOMS[room], POLICY)
 
 
 def is_start(action):
@@ -201,7 +198,7 @@ def reconcile_report(state, room, values, now):
                     and last["sent_at"] != failures.get(room, {}).get("command_at")
                     and reconcile_setting("start_power_grace_seconds") <= now-last["proxy_at"]
                     <= reconcile_setting("start_verify_seconds")
-                    and last.get("peak_watts") is not None and last["peak_watts"] < running_watts(room))
+                    and last.get("peak_watts") is not None and last["peak_watts"] <= running_watts(room))
     overrides = state.setdefault("external_overrides", {})
     _, batch = transition_for(state, room)
     if batch and room in batch["members"]:
@@ -324,7 +321,7 @@ def settle(state, live, now, *, trial=True):
             watts = start_power(action, values, now) if is_start(action) else None
             if watts is not None and now-action["proxy_at"] <= reconcile_setting("start_verify_seconds"):
                 action["peak_watts"] = max(action.get("peak_watts") or 0, watts)
-                if action["peak_watts"] >= running_watts(room) and state.get("start_failures", {}).pop(room, None):
+                if action["peak_watts"] > running_watts(room) and state.get("start_failures", {}).pop(room, None):
                     audit("start_verified_by_power", room=room, command_at=action["sent_at"], watts=action["peak_watts"])
             for minute in (5, 15):
                 key = str(minute)
@@ -343,7 +340,7 @@ def settle(state, live, now, *, trial=True):
         adapter = values["adapter"]
         watts = numeric(adapter.get("power"))
         age = numeric(adapter.get("from_power_s"))
-        if (adapter.get("mode") in ACTIVE and watts is not None and watts >= running_watts(room)
+        if (adapter.get("mode") in ACTIVE and watts is not None and watts > running_watts(room)
                 and age is not None and 0 <= age <= POWER_REPORT_GAP_SECONDS):
             report_at = adapter.get("power_report_at")
             if report_at is None:
