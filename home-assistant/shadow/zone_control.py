@@ -1210,9 +1210,22 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
     # equipment can act only when its physical area is observed and protected.
     known_groups = {unit["lock_group"] for unit in units.values()}
     orphan_hold = any(key not in known_groups for key in state["holds"])
-    uncertain = {zone for a in state["commands"] if a["status"] == "unconfirmed" and a["room"] in units
-                 and (orphan_hold or units[a["room"]]["lock_group"] in state["holds"])
-                 for zone in units[a["room"]]["influences"]}
+    uncertain_window = policy.get("command_uncertain_seconds", 180)
+    cmd_failures = state.get("command_failures", {})
+    uncertain = {
+        zone for a in state["commands"] if a["status"] == "unconfirmed" and a["room"] in units
+        and (
+            orphan_hold
+            or units[a["room"]]["lock_group"] in state["holds"]
+            or (
+                (cf := cmd_failures.get(a["room"])) is not None
+                and cf.get("command_at") == a["sent_at"]
+                and now < cf.get("until", 0)
+                and now - cf.get("at", a["sent_at"]) <= uncertain_window
+            )
+        )
+        for zone in units[a["room"]]["influences"]
+    }
     control_ready = ready if control_ready is None else control_ready
     response = learn_home_response(local, topology, zones, modes, output, readings, live)
     offsets = learn_setpoint_offset(local, topology, zones, live, readings, now)

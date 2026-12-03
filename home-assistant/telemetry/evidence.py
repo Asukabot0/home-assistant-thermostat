@@ -38,7 +38,7 @@ STATIC_LABELS = {"heat", "cool", "auto", "off", "on", "fan_only", "dry", "proxy_
                  "TypeError", "AttributeError", "OperationalError", "IntegrityError", "HTTPError", "OSError", "TimeoutError",
                  "ValueError", "KeyError", "DiskIOError", "True", "False", "model",
                  "idle", "cruise", "boost", "fan", "compressor", "mmwave", "pir", "combined", "cascade", "legacy"}
-RECONCILE_AUDIT_FIELDS = "previous reported until count mode peak_watts retry_at hold_until watts"
+RECONCILE_AUDIT_FIELDS = "previous reported until count mode peak_watts retry_at hold_until watts reason"
 
 
 def json_bytes(obj):
@@ -265,6 +265,7 @@ def read_journal(folder, start, end, captured, schema):
               "parked": schema.convert(current.get("parked", {})),
               "external_overrides": schema.convert(current.get("external_overrides", {})),
               "start_failures": schema.convert(current.get("start_failures", {})),
+              "command_failures": schema.convert(current.get("command_failures", {})),
               "transitions": schema.convert(current.get("transitions", {})),
               "pending": [schema.record(a, COMMAND_FIELDS) for a in current.get("commands", ()) if a["status"] in {"prepared","accepted"}]}
     return sorted(commands.values(), key=lambda a: (a["sent_at"],a["id"])), status

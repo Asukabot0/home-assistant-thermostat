@@ -545,3 +545,33 @@
 - 影响：当前不改变任何控制行为；待主机 `topology.json` 登记人在传感器并重部署遥测导出器后，即可在后续小时证据包中匿名统计各房间无人时长与误报率，为下一阶段接入 30 分钟宽带退守提供实证依据。
 - 关联：#21、D-0038、D-0040
 
+### D-0042 偶发发令通信失败改用有界退避，取消永久故障锁并收窄跨房 `uncertain_zones` 窗口
+
+- 日期：2026-12-03（+08）
+- 状态：已采纳
+- 类别：安全与保护
+- 决定者：仓库所有者于 2026-12-03 17:09（+08）在对话中确认方案并要求改代码，代理实现
+- 背景：`2026-12-03 00:11:31`（+08）客厅制冷调温（24℃→23℃）遇米家云端约 6 秒「设备操作超时」（HA 返回 HTTP 500）。旧试点期逻辑将该单次偶发超时写入无自动过期的 `state["holds"]`，使客厅连续失控近 14 小时（停在 `cool 24℃`、午后过冷至 22.0℃ 且单机 13 小时耗电超 3.8 kWh）；同时 `uncertain_zones` 按"24 小时内存在未确认指令且锁组在 `holds` 中"连坐锁死卧室与书房的开机和加码，导致书房被关机后整整 12.5 小时无法重启、热至 27.46℃。
+- 决定：
+  - `continuous_pilot.py` 新增有界 `command_failures` 状态与 `house_policy.json` 参数：`command_failure_backoff_seconds`（默认 180 秒）、`command_failure_limit`（默认 3 次）、`command_failure_hold_seconds`（默认 1800 秒，即 30 分钟）、`command_failure_reset_seconds`（默认 3600 秒）、`command_uncertain_seconds`（默认 180 秒）。
+  - HA/米家调用异常（`HTTPError`、`OSError`）及伴侣回报超时或不一致不再写入永久 `state["holds"]`，改为记录 `command_failures[room]`：第 1、2 次连续失败分别退避 180 秒、360 秒，连续失败达到 `command_failure_limit`（3 次）后暂停 `command_failure_hold_seconds`（30 分钟）再自动试探；退避期内 `house_dispatch.final_gate`、`yielded()` 与 `steady_learning` 均阻止复发。任一后续指令收到正常 `proxy_echo` 或超过 `command_failure_reset_seconds`（1 小时）且退避已满时自动清零。
+  - 若退避期内伴侣迟到上报并匹配该条未确认指令的预期状态（迟到回显），直接对齐基线、续接在途事务并清除 `command_failures`，不误判为 1 小时人工外部调整（`external_override`）；若出现与预期不符的其他状态变化，仍按 D-0001/D-0002 识别为人工调整。
+  - 进程崩溃截断在途发令（启动时发现 `prepared`）、2 小时有界试点模式确认（`trial=True`）、人工 `manual_holds` 及 D-0014 孤立锁组闭锁仍保留在 `state["holds"]` / `manual_holds` 中人工解除；升级时 `release_legacy_holds()` 自动释放当前活动锁组上旧版自动写入的两种瞬态通信失败锁，并对齐实时基线（孤立锁组与崩溃锁不释放）。
+  - `cascade_control.py`（及回退路径 `zone_control.py`）将 `command_failures` 引发的跨房 `uncertain_zones` 严格收窄至该条最新未确认指令落稳窗内（`now < until` 且 `now - at <= command_uncertain_seconds`，默认 180 秒）；即使某机因连续失败进入 30 分钟退避，超过 180 秒后也不再连坐阻断邻房开机或加码。
+  - `telemetry/evidence.py` 在 `current-state.json` 并行导出 `command_failures`，并在审计字段中保留 `reason`（不改变 `summary.json` 结构与 `SUMMARY_REVISION`）。
+- 备选与取舍：仅对 `set_temperature` 的 HTTP 500 放行，或给 `state["holds"]` 统一加定时过期。前者属于按报错症状打补丁，覆盖不到模式指令或回报超时；后者会削弱进程崩溃（`prepared`）与 D-0014 孤立锁组的人工闭锁语义。分拆瞬态通信失败至有界 `command_failures` 更干净且与 D-0003 `start_failures` 一致。
+- 影响：单次米家云端超时最多暂缓该机 3 分钟即自动恢复闭环，不再因一次网络/云端抖动瘫痪全屋；升级部署后现网客厅残留的旧版 HTTP 500 锁将自动释放并对齐基线。
+- 关联：D-0001、D-0003、D-0014、D-0038
+
+### D-0043 串级邻区舒适风险改按实测越界判定，取消 10 分钟线性斜率外推否决
+
+- 日期：2026-12-03（+08）
+- 状态：已采纳
+- 类别：控制策略
+- 决定者：仓库所有者于 2026-12-03 17:09（+08）在对话中确认方案并要求改代码，代理实现
+- 背景：`2026-12-03 01:29–01:32`（+08）客厅实测降至 `23.7℃`（仅偏目标 `-0.3℃`，远在舒适带 `±0.7℃` 内），但 `cascade_control.coupled_peer_risk()` 使用 `recent_trend` 两点斜率（`-0.403℃/10 分钟`）线性外推出 `projected_adverse = 0.703℃ > 0.7℃`，误报 `peer_comfort_risk`，触发 `cascade_peer_ease` 与两次 `cascade_peer_veto_off` 将书房与卧室双双关机。此前 D-0020 已明确禁止将 `recent_trend` 用于邻区风险判定。
+- 决定：`cascade_control.coupled_peer_risk()` 取消 10 分钟线性斜率外推，直接按耦合邻区及约束点的实测不利偏差 `side = direction × (measured - target)` 判定：仅当实测越过舒适带（`side > comfort_band`）时记为 `peer_comfort_risk` 触发减载/否决，达到 `ideal_band - peer_ideal_guard_c`（0.4℃）时记为 `peer_near_boundary`。审计中 `projected_adverse` 保留同值字段以兼容既有遥测结构。
+- 备选与取舍：仅在邻区处于失败锁时跳过 `peer_veto_off`。未采纳，在客厅正常降温阶段两点斜率同样会产生 0.4℃/10 分钟的瞬时步阶，问题本质是跨房关机不应建立在噪声两点外推上。
+- 影响：耦合邻区仍在舒适带内时不再因瞬时降温斜率被误关邻房空调；仅当邻区实测确实越过 `±0.7℃` 舒适带时才触发跨房保护。
+- 关联：D-0020、D-0038、D-0042
+

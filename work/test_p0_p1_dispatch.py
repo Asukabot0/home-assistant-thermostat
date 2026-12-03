@@ -418,7 +418,9 @@ class DispatchTests(unittest.TestCase):
             self.assertEqual(failed.call_count, 1)
         self.assertEqual(state["commands"][-1]["status"], "unconfirmed")
         self.assertEqual(state["baselines"]["living"], ["heat", 27, "auto"])
-        self.assertIn("living_study", state["holds"])
+        self.assertEqual(state["holds"], {})
+        self.assertEqual(state["command_failures"]["living"]["count"], 1)
+        self.assertEqual(state["command_failures"]["living"]["until"], self.now + 180)
         self.assertEqual(state["transitions"]["living_study"]["members"]["living"]["phase"], "initial")
 
     def test_unconfirmed_prepared_is_locked_after_restart_without_duplicate(self):
@@ -613,7 +615,8 @@ class DispatchTests(unittest.TestCase):
         self.now+=130
         state=self.snapshot()
         self.assertEqual(state["commands"][-1]["status"],"unconfirmed")
-        self.assertIn("bedroom",state["holds"])
+        self.assertEqual(state["holds"],{})
+        self.assertEqual(state["command_failures"]["bedroom"]["count"],1)
         self.assertEqual(len(self.calls),1)
 
     def start_for_initial(self, mode, inherited):

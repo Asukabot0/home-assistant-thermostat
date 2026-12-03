@@ -42,9 +42,15 @@ AUDIT = logging.getLogger("thermostat.live")
 RELEASE = {}
 # Written automatically by earlier releases; operator-written holds keep other text.
 LEGACY_EXTERNAL_HOLD = "检测到外部修改了空调设置，已暂停该机"
+LEGACY_TRANSIENT_HOLDS = frozenset({
+    "米家调用失败或未及时返回，已暂停复发",
+    "伴侣回报超时或与指令不一致，已暂停复发",
+})
 RECONCILE_DEFAULTS = {"external_override_seconds": 3600, "start_verify_seconds": 900, "start_power_grace_seconds": 240,
                       "start_retry_limit": 2, "start_retry_backoff_seconds": 900, "start_failure_hold_seconds": 7200,
-                      "start_failure_reset_seconds": 86400}
+                      "start_failure_reset_seconds": 86400, "command_failure_backoff_seconds": 180,
+                      "command_failure_limit": 3, "command_failure_hold_seconds": 1800,
+                      "command_failure_reset_seconds": 3600, "command_uncertain_seconds": 180}
 RUNNING_WATTS_FLOOR = 30
 
 
@@ -178,6 +184,30 @@ def park_from_report(state, room, values, previous_mode, started_at=None):
                                             "started_at": off_at if started_at is None else started_at}
 
 
+def action_echoed(action, signature):
+    mode, setpoint, _ = signature
+    if action["kind"] == "temperature":
+        return signature == tuple(action["expected"])
+    return mode == action["value"] and (mode == "off" or numeric(setpoint) is not None and 16 <= setpoint <= 30)
+
+
+def record_command_failure(state, room, action, now, reason):
+    failures = state.setdefault("command_failures", {})
+    earlier = failures.get(room, {})
+    recent = bool(earlier) and now - earlier.get("at", now) <= reconcile_setting("command_failure_reset_seconds")
+    count = earlier.get("count", 0) + 1 if recent else 1
+    if count >= reconcile_setting("command_failure_limit"):
+        delay = reconcile_setting("command_failure_hold_seconds")
+    else:
+        delay = reconcile_setting("command_failure_backoff_seconds") * 2**(count - 1)
+    entry = {"count": count, "at": now, "until": now + delay, "command_at": action["sent_at"],
+             "status": action["status"], "reason": reason}
+    failures[room] = entry
+    audit("command_failure", room=room, command_at=action["sent_at"], status=action["status"],
+          count=count, until=entry["until"], reason=reason)
+    return entry
+
+
 def reconcile_report(state, room, values, now):
     """Adopt a reported state that no pending command explains, without a standing pause."""
     signature = list(values["signature"][:3])
@@ -190,6 +220,32 @@ def reconcile_report(state, room, values, now):
             park_from_report(state, room, values, "off")
         audit("stopped_report_drift", room=room, previous=previous, reported=signature)
         return
+    cmd_failure = state.get("command_failures", {}).get(room)
+    if cmd_failure is not None and now <= cmd_failure.get("until", 0):
+        failed = next((a for a in reversed(state["commands"])
+                       if a["room"] == room and a["sent_at"] == cmd_failure.get("command_at")
+                       and a["status"] == "unconfirmed"), None)
+        if failed is not None and action_echoed(failed, tuple(signature)):
+            state["command_failures"].pop(room, None)
+            if signature[0] == "off":
+                park_from_report(state, room, values,
+                                 failed["before"][0] if failed["before"][0] in ACTIVE else "off",
+                                 failed.get("before_mode_at"))
+                if failed["purpose"] in {"handoff_off", "cascade_handoff_off"}:
+                    state["parked"][room]["handoff"] = True
+            else:
+                parked.pop(room, None)
+            _, batch = transition_for(state, room)
+            if batch and failed.get("transaction") == batch["id"]:
+                member = batch["members"][room]
+                batch["ready_at"] = max(now, failed["sent_at"] + BATCH_SPACING)
+                if failed["purpose"] in {"reversal_mode", "energy_start"}:
+                    member["phase"] = "initial"
+                else:
+                    member["phase"] = "done"
+            audit("command_failure_reconciled", room=room, command_at=failed["sent_at"],
+                  previous=previous, reported=signature)
+            return
     failures = state.setdefault("start_failures", {})
     last = next((a for a in reversed(state["commands"])
                  if a["room"] == room and a["status"] == "proxy_echo" and a["kind"] == "mode"), None)
@@ -241,6 +297,22 @@ def release_legacy_holds(state, live):
         if signature[0] == "off" and room not in state["parked"]:
             park_from_report(state, room, values, previous[0] if previous[0] in ACTIVE else "off")
         audit("legacy_external_hold_released", room=room, previous=previous, reported=signature)
+    known_groups = active_lock_groups(live)
+    for key in [k for k, reason in state["holds"].items() if k in known_groups and reason in LEGACY_TRANSIENT_HOLDS]:
+        rooms = [r for r in live if group(r) == key]
+        if not rooms or any(live[r]["signature"][0] in {"unavailable", "unknown"} for r in rooms):
+            continue
+        reason = state["holds"].pop(key)
+        for room in rooms:
+            values = live[room]
+            signature = list(values["signature"][:3])
+            previous = state["baselines"][room]
+            state["baselines"][room] = signature
+            if signature[0] == "off" and room not in state["parked"]:
+                park_from_report(state, room, values, previous[0] if previous[0] in ACTIVE else "off")
+            elif signature[0] in ACTIVE:
+                state["parked"].pop(room, None)
+            audit("legacy_failure_hold_released", room=room, previous=previous, reported=signature, reason=reason)
 
 
 def yielded(state, room, now):
@@ -251,6 +323,15 @@ def yielded(state, room, now):
             return f"检测到外部调整，暂时让出调度至 {clock(override['until'])}"
         del state["external_overrides"][room]
         audit("external_override_expired", room=room, reported=override["reported"])
+    cmd_failure = state.get("command_failures", {}).get(room)
+    if cmd_failure is not None:
+        if now < cmd_failure.get("until", 0):
+            if cmd_failure.get("count", 0) >= reconcile_setting("command_failure_limit"):
+                return f"米家连续发令失败，暂停重试至 {clock(cmd_failure['until'])}"
+            return f"米家发令未确认，{clock(cmd_failure['until'])} 后重试"
+        if now - cmd_failure.get("at", now) > reconcile_setting("command_failure_reset_seconds"):
+            del state["command_failures"][room]
+            audit("command_failure_expired", room=room, count=cmd_failure.get("count"))
     failure = state.get("start_failures", {}).get(room)
     if failure is not None:
         if now < failure.get("hold_until", 0):
@@ -277,11 +358,12 @@ def settle(state, live, now, *, trial=True):
             holds[group(room)] = "发令结果未写入，已暂停复发"
         elif action["status"] == "accepted":
             mode, setpoint, _ = signature
-            echoed = (signature == tuple(action["expected"]) if action["kind"] == "temperature" else
-                      mode == action["value"] and (mode == "off" or numeric(setpoint) is not None and 16 <= setpoint <= 30))
+            echoed = action_echoed(action, signature)
             if echoed and action["sent_at"]-1 <= values["adapter"]["updated_at"] <= action["sent_at"]+ECHO_TIMEOUT:
                 action.update(status="proxy_echo", proxy_at=values["adapter"]["updated_at"])
                 state["baselines"][room] = list(signature)
+                if cleared := state.get("command_failures", {}).pop(room, None):
+                    audit("command_failure_cleared", room=room, command_at=action["sent_at"], count=cleared.get("count"))
                 if TOPOLOGY is None and action["kind"] == "temperature" and action.get("target_at_send") is not None and mode in ACTIVE:
                     state.setdefault("last_mode_setting", {}).setdefault(room, {})[mode] = {
                         "target": action["target_at_send"], "value": setpoint, "at": action["proxy_at"]}
@@ -314,7 +396,7 @@ def settle(state, live, now, *, trial=True):
             elif age >= ECHO_TIMEOUT or (signature not in (tuple(action["before"]), (None, None, None))
                                          and mode not in {"unavailable", "unknown"} and not echoed):
                 action["status"] = "unconfirmed"
-                holds[group(room)] = "伴侣回报超时或与指令不一致，已暂停复发"
+                record_command_failure(state, room, action, now, "伴侣回报超时或与指令不一致")
         if previous_status != action["status"]:
             audit("receipt", room=room, command_at=action["sent_at"], status=action["status"], http=action.get("http"))
         if action["status"] == "proxy_echo":
@@ -387,7 +469,10 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
     orphan_holds = {k: v for k, v in state["holds"].items() if k not in known_groups}
     for key, batch in list(transitions.items()):
         member_rooms = batch.get("members", {})
-        held = key in state["holds"] or any(group(r) in state["holds"] for r in member_rooms if r in live)
+        held = key in state["holds"] or any(
+            group(r) in state["holds"] or now < state.get("command_failures", {}).get(r, {}).get("until", 0)
+            for r in member_rooms if r in live
+        )
         for room, member in member_rooms.items():
             if room not in live:
                 if member.get("phase") != "done":
@@ -538,7 +623,10 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
             members.pop(room, None)
         for key, batch in list(transitions.items()):
             member_rooms = batch.get("members", {})
-            held = key in state["holds"] or any(group(r) in state["holds"] for r in member_rooms if r in live)
+            held = key in state["holds"] or any(
+                group(r) in state["holds"] or now < state.get("command_failures", {}).get(r, {}).get("until", 0)
+                for r in member_rooms if r in live
+            )
             if not held and set(member_rooms) <= set(live) and all(m["phase"] == "done" for m in member_rooms.values()):
                 del transitions[key]
         busy_groups = set(transitions) | {group(r) for r in members if r in live}
@@ -791,7 +879,8 @@ def cycle(call):
     received = time()
     action["relay_at"] = received
     if action["status"] != "accepted":
-        state["holds"][group(room)] = "米家调用失败或未及时返回，已暂停复发"
+        reason = "米家调用被拒绝" if action["status"] == "rejected" else "米家调用失败或未及时返回"
+        record_command_failure(state, room, action, received, reason)
     put_state(path, state)
     save_receipt(DATA_DIR, room, sent, action["status"], received, purpose=purpose)
     audit("relay", room=room, command_at=sent, status=action["status"], http=action.get("http"))

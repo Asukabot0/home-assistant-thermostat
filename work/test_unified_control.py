@@ -586,12 +586,15 @@ class UnifiedCycleTests(unittest.TestCase):
         pilot.cycle(fail)
         state=json.loads(self.h.journal.read_bytes())
         self.assertEqual(state["commands"][-1]["status"],"unconfirmed")
-        self.assertIn("bedroom",state["holds"])
+        self.assertEqual(state["holds"],{})
+        self.assertEqual(state["command_failures"]["bedroom"]["count"],1)
         state["commands"][-1]["status"]="prepared"
         self.h.journal.write_text(json.dumps(state))
         self.run_cycle(60)
         self.assertEqual(self.h.calls,[])
-        self.assertEqual(json.loads(self.h.journal.read_bytes())["commands"][-1]["status"],"unconfirmed")
+        recovered=json.loads(self.h.journal.read_bytes())
+        self.assertEqual(recovered["commands"][-1]["status"],"unconfirmed")
+        self.assertIn("bedroom",recovered["holds"])
 
     def test_new_zone_and_outdoor_inputs_with_renamed_equipment(self):
         rooms={"a_"+key:value for key,value in pilot.ROOMS.items()}
