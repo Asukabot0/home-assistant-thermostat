@@ -470,13 +470,26 @@ class CascadeControlTests(unittest.TestCase):
         self.assertEqual(state["command_failures"]["living"]["count"], 1)
         # 30 s later, the timed-out command (temperature -> 23) actually takes effect on the AC!
         v = self.h.live["living"]
+        late_at = self.h.now + 20
         v["signature"] = ("cool", 23, *v["signature"][2:])
-        v["adapter"].update(setpoint=23, updated_at=self.h.now + 20)
+        v["adapter"].update(setpoint=23, updated_at=late_at)
         state = self.run_cycle(30, bed=24.0, lounge=24.8, study=24.0, powers={"living": 130})
+        # Late echo is recorded as proxy_echo with its timestamp, so cascade_control respects boost_wait (480 s)
+        # and does NOT immediately stack 23 -> 22 C on the same cycle!
+        self.assertEqual(len(state["commands"]), 1)
+        self.assertEqual(state["commands"][0]["status"], "proxy_echo")
+        self.assertEqual(state["commands"][0]["proxy_at"], late_at)
         self.assertEqual(state["baselines"]["living"], ["cool", 23, "auto"])
         self.assertEqual(state.get("command_failures", {}), {})
         self.assertEqual(state.get("external_overrides", {}), {})
         self.assertEqual(self.trace()["uncertain_zones"], [])
+        # Still inside the 480 s boost wait -> must NOT stack another boost yet.
+        state = self.run_cycle(200, bed=24.0, lounge=24.8, study=24.0, powers={"living": 130})
+        self.assertEqual(len(state["commands"]), 1)
+        # Once 480 s passes after proxy_at with a fresh unimproved report -> now allowed to boost 23 -> 22 C.
+        state = self.run_cycle(360, bed=24.0, lounge=24.8, study=24.0, powers={"living": 130})
+        self.assertEqual([(c["room"], c["purpose"], c["value"]) for c in state["commands"]],
+                         [("living", "cascade_boost", 23), ("living", "cascade_boost", 22)])
 
     def test_legacy_transient_failure_hold_auto_releases_while_keeping_crash_and_orphan_holds(self):
         self.scene(bed=("off", 25, 24.0, 1), lounge=("cool", 24, 24.0, 140), study=("off", 25, 25.0, 1))

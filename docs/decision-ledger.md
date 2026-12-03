@@ -555,7 +555,7 @@
 - 决定：
   - `continuous_pilot.py` 新增有界 `command_failures` 状态与 `house_policy.json` 参数：`command_failure_backoff_seconds`（默认 180 秒）、`command_failure_limit`（默认 3 次）、`command_failure_hold_seconds`（默认 1800 秒，即 30 分钟）、`command_failure_reset_seconds`（默认 3600 秒）、`command_uncertain_seconds`（默认 180 秒）。
   - HA/米家调用异常（`HTTPError`、`OSError`）及伴侣回报超时或不一致不再写入永久 `state["holds"]`，改为记录 `command_failures[room]`：第 1、2 次连续失败分别退避 180 秒、360 秒，连续失败达到 `command_failure_limit`（3 次）后暂停 `command_failure_hold_seconds`（30 分钟）再自动试探；退避期内 `house_dispatch.final_gate`、`yielded()` 与 `steady_learning` 均阻止复发。任一后续指令收到正常 `proxy_echo` 或超过 `command_failure_reset_seconds`（1 小时）且退避已满时自动清零。
-  - 若退避期内伴侣迟到上报并匹配该条未确认指令的预期状态（迟到回显），直接对齐基线、续接在途事务并清除 `command_failures`，不误判为 1 小时人工外部调整（`external_override`）；若出现与预期不符的其他状态变化，仍按 D-0001/D-0002 识别为人工调整。
+  - 若退避期内伴侣迟到上报并匹配该条未确认指令的预期状态（迟到回显），补记为 `proxy_echo` 回执（含 `proxy_at`）以保持后续发令间隔与反馈等待，直接对齐基线、续接在途事务并清除 `command_failures`，不误判为 1 小时人工外部调整（`external_override`）；若出现与预期不符的其他状态变化，仍按 D-0001/D-0002 识别为人工调整。
   - 进程崩溃截断在途发令（启动时发现 `prepared`）、2 小时有界试点模式确认（`trial=True`）、人工 `manual_holds` 及 D-0014 孤立锁组闭锁仍保留在 `state["holds"]` / `manual_holds` 中人工解除；升级时 `release_legacy_holds()` 自动释放当前活动锁组上旧版自动写入的两种瞬态通信失败锁，并对齐实时基线（孤立锁组与崩溃锁不释放）。
   - `cascade_control.py`（及回退路径 `zone_control.py`）将 `command_failures` 引发的跨房 `uncertain_zones` 严格收窄至该条最新未确认指令落稳窗内（`now < until` 且 `now - at <= command_uncertain_seconds`，默认 180 秒）；即使某机因连续失败进入 30 分钟退避，超过 180 秒后也不再连坐阻断邻房开机或加码。
   - `telemetry/evidence.py` 在 `current-state.json` 并行导出 `command_failures`，并在审计字段中保留 `reason`（不改变 `summary.json` 结构与 `SUMMARY_REVISION`）。

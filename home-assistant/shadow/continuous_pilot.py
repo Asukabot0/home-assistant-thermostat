@@ -208,6 +208,41 @@ def record_command_failure(state, room, action, now, reason):
     return entry
 
 
+def acknowledge_echo(state, room, action, signature, proxy_at, now, *, trial=False):
+    mode, setpoint, _ = signature
+    action.update(status="proxy_echo", proxy_at=proxy_at)
+    state["baselines"][room] = list(signature)
+    if TOPOLOGY is None and action["kind"] == "temperature" and action.get("target_at_send") is not None and mode in ACTIVE:
+        state.setdefault("last_mode_setting", {}).setdefault(room, {})[mode] = {
+            "target": action["target_at_send"], "value": setpoint, "at": proxy_at}
+    if action["purpose"] in {"energy_off", "handoff_off", "cascade_handoff_off"}:
+        if TOPOLOGY is None and action.get("target_at_send") is not None and numeric(action["before"][1]) is not None:
+            state.setdefault("last_mode_setting", {}).setdefault(room, {})[action["before"][0]] = {
+                "target": action["target_at_send"], "value": action["before"][1], "at": proxy_at}
+        state.setdefault("parked", {})[room] = {"off_at": proxy_at,
+            "mode": action["before"][0], "started_at": action["before_mode_at"]}
+        if action["purpose"] in {"handoff_off", "cascade_handoff_off"}:
+            state["parked"][room]["handoff"] = True
+    elif action["purpose"] == "energy_start":
+        state.setdefault("parked", {}).pop(room, None)
+    _, batch = transition_for(state, room)
+    if batch and action.get("transaction") == batch["id"]:
+        member = batch["members"][room]
+        batch["ready_at"] = max(proxy_at, action["sent_at"] + BATCH_SPACING)
+        if action["purpose"] == "reversal_off":
+            duration = ROOMS[room]["transition_off_seconds"]
+            if not 180 <= duration <= 300:
+                raise ValueError("transition_off_seconds must be between 180 and 300")
+            member.update(phase="off", off_echo_at=proxy_at,
+                          off_until=max(now, proxy_at) + duration)
+        elif action["purpose"] in {"reversal_mode", "energy_start"}:
+            member["phase"] = "initial"
+        else:
+            member["phase"] = "done"
+    elif action["kind"] == "mode" and trial:
+        state["holds"][group(room)] = "换向已收到伴侣回报，待核对室内机实际模式"
+
+
 def reconcile_report(state, room, values, now):
     """Adopt a reported state that no pending command explains, without a standing pause."""
     signature = list(values["signature"][:3])
@@ -226,23 +261,17 @@ def reconcile_report(state, room, values, now):
                        if a["room"] == room and a["sent_at"] == cmd_failure.get("command_at")
                        and a["status"] == "unconfirmed"), None)
         if failed is not None and action_echoed(failed, tuple(signature)):
+            updated = values["adapter"].get("updated_at")
+            proxy_at = updated if updated is not None and failed["sent_at"] - 1 <= updated <= now else now
             state["command_failures"].pop(room, None)
-            if signature[0] == "off":
+            acknowledge_echo(state, room, failed, tuple(signature), proxy_at, now, trial=False)
+            if signature[0] == "off" and room not in parked:
                 park_from_report(state, room, values,
                                  failed["before"][0] if failed["before"][0] in ACTIVE else "off",
                                  failed.get("before_mode_at"))
-                if failed["purpose"] in {"handoff_off", "cascade_handoff_off"}:
-                    state["parked"][room]["handoff"] = True
-            else:
+            elif signature[0] in ACTIVE:
                 parked.pop(room, None)
-            _, batch = transition_for(state, room)
-            if batch and failed.get("transaction") == batch["id"]:
-                member = batch["members"][room]
-                batch["ready_at"] = max(now, failed["sent_at"] + BATCH_SPACING)
-                if failed["purpose"] in {"reversal_mode", "energy_start"}:
-                    member["phase"] = "initial"
-                else:
-                    member["phase"] = "done"
+            audit("receipt", room=room, command_at=failed["sent_at"], status="proxy_echo", http=failed.get("http"))
             audit("command_failure_reconciled", room=room, command_at=failed["sent_at"],
                   previous=previous, reported=signature)
             return
@@ -360,39 +389,9 @@ def settle(state, live, now, *, trial=True):
             mode, setpoint, _ = signature
             echoed = action_echoed(action, signature)
             if echoed and action["sent_at"]-1 <= values["adapter"]["updated_at"] <= action["sent_at"]+ECHO_TIMEOUT:
-                action.update(status="proxy_echo", proxy_at=values["adapter"]["updated_at"])
-                state["baselines"][room] = list(signature)
                 if cleared := state.get("command_failures", {}).pop(room, None):
                     audit("command_failure_cleared", room=room, command_at=action["sent_at"], count=cleared.get("count"))
-                if TOPOLOGY is None and action["kind"] == "temperature" and action.get("target_at_send") is not None and mode in ACTIVE:
-                    state.setdefault("last_mode_setting", {}).setdefault(room, {})[mode] = {
-                        "target": action["target_at_send"], "value": setpoint, "at": action["proxy_at"]}
-                if action["purpose"] in {"energy_off", "handoff_off", "cascade_handoff_off"}:
-                    if TOPOLOGY is None and action.get("target_at_send") is not None and numeric(action["before"][1]) is not None:
-                        state.setdefault("last_mode_setting", {}).setdefault(room, {})[action["before"][0]] = {
-                            "target": action["target_at_send"], "value": action["before"][1], "at": action["proxy_at"]}
-                    state.setdefault("parked", {})[room] = {"off_at": action["proxy_at"],
-                        "mode": action["before"][0], "started_at": action["before_mode_at"]}
-                    if action["purpose"] in {"handoff_off", "cascade_handoff_off"}:
-                        state["parked"][room]["handoff"] = True
-                elif action["purpose"] == "energy_start":
-                    state.setdefault("parked", {}).pop(room, None)
-                _, batch = transition_for(state, room)
-                if batch and action.get("transaction") == batch["id"]:
-                    member = batch["members"][room]
-                    batch["ready_at"] = max(action["proxy_at"], action["sent_at"] + BATCH_SPACING)
-                    if action["purpose"] == "reversal_off":
-                        duration = ROOMS[room]["transition_off_seconds"]
-                        if not 180 <= duration <= 300:
-                            raise ValueError("transition_off_seconds must be between 180 and 300")
-                        member.update(phase="off", off_echo_at=action["proxy_at"],
-                                      off_until=max(now, action["proxy_at"]) + duration)
-                    elif action["purpose"] in {"reversal_mode", "energy_start"}:
-                        member["phase"] = "initial"
-                    else:
-                        member["phase"] = "done"
-                elif action["kind"] == "mode" and trial:
-                    holds[group(room)] = "换向已收到伴侣回报，待核对室内机实际模式"
+                acknowledge_echo(state, room, action, signature, values["adapter"]["updated_at"], now, trial=trial)
             elif age >= ECHO_TIMEOUT or (signature not in (tuple(action["before"]), (None, None, None))
                                          and mode not in {"unavailable", "unknown"} and not echoed):
                 action["status"] = "unconfirmed"
