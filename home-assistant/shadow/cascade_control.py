@@ -53,6 +53,7 @@ CASCADE_DEFAULTS = {
     "cascade_boost_wait_seconds": 480,
     "cascade_hysteresis_lock_seconds": 900,
     "cascade_forecast_seconds": 600,
+    "command_uncertain_seconds": 180,
 }
 MAX_SLOPE_C = 1.5
 GAP_DETECT_SECONDS = 300
@@ -335,20 +336,18 @@ def coupled_peer_risk(room, mode, zones, topology, policy):
         zone = zones[peer]
         checks = []
         if peer != home:
-            checks.append((peer, zone["measured"], zone["quality"], zone.get("recent_trend") or zone.get("trend")))
-        checks.extend((k, s["value"], s["quality"], None) for k, s in zone["constraints"].items())
-        for key, measured, quality, slope in checks:
+            checks.append((peer, zone["measured"], zone["quality"]))
+        checks.extend((k, s["value"], s["quality"]) for k, s in zone["constraints"].items())
+        for key, measured, quality in checks:
             if quality != "fresh" or zone["target"] is None or measured is None:
                 limits.append({"point": key, "reason": "peer_observation_missing", "influence": influence})
                 continue
             side = direction * (measured - zone["target"])
-            delta = max(-MAX_SLOPE_C, min(MAX_SLOPE_C, slope["delta"])) if slope else 0.0
-            projected = side + max(0.0, direction * delta)
-            reason = ("peer_comfort_risk" if max(side, projected) > policy["comfort_band"] + TEMP_EPSILON else
-                      "peer_near_boundary" if max(side, projected) >= policy["ideal_band"] - policy["peer_ideal_guard_c"] else None)
+            reason = ("peer_comfort_risk" if side > policy["comfort_band"] + TEMP_EPSILON else
+                      "peer_near_boundary" if side >= policy["ideal_band"] - policy["peer_ideal_guard_c"] else None)
             if reason:
                 limits.append({"point": key, "reason": reason, "influence": influence,
-                               "deviation": side, "projected_adverse": projected})
+                               "deviation": side, "projected_adverse": side})
     return limits
 
 
@@ -448,9 +447,22 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
 
     known_groups = {unit["lock_group"] for unit in units.values()}
     orphan_hold = any(key not in known_groups for key in state["holds"])
-    uncertain = {zone for a in state["commands"] if a["status"] == "unconfirmed" and a["room"] in units
-                 and (orphan_hold or units[a["room"]]["lock_group"] in state["holds"])
-                 for zone in units[a["room"]]["influences"]}
+    uncertain_window = setting(policy, "command_uncertain_seconds")
+    cmd_failures = state.get("command_failures", {})
+    uncertain = {
+        zone for a in state["commands"] if a["status"] == "unconfirmed" and a["room"] in units
+        and (
+            orphan_hold
+            or units[a["room"]]["lock_group"] in state["holds"]
+            or (
+                (cf := cmd_failures.get(a["room"])) is not None
+                and cf.get("command_at") == a["sent_at"]
+                and now < cf.get("until", 0)
+                and now - cf.get("at", a["sent_at"]) <= uncertain_window
+            )
+        )
+        for zone in units[a["room"]]["influences"]
+    }
 
     # Each zone is served strictly by its own home actuator.
     home_unit = {unit["zone"]: room for room, unit in units.items() if room in connected}

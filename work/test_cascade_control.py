@@ -347,9 +347,9 @@ class CascadeControlTests(unittest.TestCase):
 
     def test_unconfirmed_influencing_command_blocks_cascade_strengthening(self):
         self.scene(bed=("off", 25, 24.0, 1), lounge=("cool", 25, 24.8, 19), study=("off", 25, 24.0, 1))
-        # Study has an unconfirmed command and a held lock group -> influences office AND lounge (0.35).
+        # Study has a crash-interrupted unconfirmed command and a held lock group -> influences office AND lounge (0.35).
         self.h.update_state(
-            holds={"study": "伴侣回报超时或与指令不一致，已暂停复发"},
+            holds={"study": "发令结果未写入，已暂停复发"},
             commands=[{
                 "room": "study", "kind": "mode", "value": "cool", "before": ["off", 25, "auto"],
                 "sent_at": self.h.now - 100, "status": "unconfirmed", "purpose": "energy_start",
@@ -372,6 +372,174 @@ class CascadeControlTests(unittest.TestCase):
             set(self.rooms), state, self.rooms, policy=pilot.POLICY, topology=self.topology, trace=trace,
         )
         self.assertEqual(gate_reason, "区域受未确认指令影响，暂停加码")
+
+    def test_http500_uses_bounded_backoff_and_recovers_without_permanent_hold(self):
+        from urllib.error import HTTPError
+        self.scene(bed=("off", 25, 24.0, 1), lounge=("cool", 24, 24.8, 130), study=("off", 25, 25.0, 1))
+        self.run_cycle(bed=24.0, lounge=24.8, study=25.0, powers={"living": 130})
+        self.run_cycle(60, bed=24.0, lounge=24.8, study=25.0, powers={"living": 130})
+        # Make lounge trigger cascade_boost -> 23 and fail with HA HTTP 500 (e.g. Mijia cloud 6s timeout).
+        self.h.now += 450
+        for r, deg in (("bedroom", 24.0), ("living", 24.8), ("study", 24.0)):
+            self.h.live[r]["temperature"] = deg
+            self.h.observe(r)
+        with patch.object(self.h, "request", side_effect=HTTPError("http://fixture", 500, "timeout", {}, None)):
+            state = self.h.snapshot()
+        self.assertEqual(state["holds"], {})
+        self.assertEqual(state["commands"][-1]["status"], "unconfirmed")
+        self.assertEqual(state["command_failures"]["living"]["count"], 1)
+        fail_at = state["command_failures"]["living"]["at"]
+        self.assertEqual(state["command_failures"]["living"]["until"], fail_at + 180)
+        # During the 180 s settle window: lounge stays in backoff (no duplicate send), and peers see uncertain_zones.
+        state = self.run_cycle(60, bed=24.0, lounge=24.8, study=25.0, powers={"living": 130})
+        self.assertEqual(len(state["commands"]), 1)
+        self.assertEqual(sorted(self.trace()["uncertain_zones"]), ["lounge", "office", "sleep"])
+        # Independent safety kernel final_gate also blocks lounge during backoff.
+        readings = {r: pilot.room_advice(r, self.h.live[r]["signature"][0], offsets=self.h.live[r]["offsets"],
+                                         feedback=self.h.live[r], house_since=0) for r in self.rooms}
+        self.assertIsNotNone(final_gate(
+            ("living", "temperature", 23, "cascade_boost"), self.h.now, self.h.live, readings,
+            set(self.rooms), state, self.rooms, policy=pilot.POLICY, topology=self.topology, trace=self.trace(),
+        ))
+        # After 180 s expires: uncertain_zones clears, lounge retries cleanly and clears command_failures on proxy_echo.
+        self.h.auto_echo = True
+        state = self.run_cycle(140, bed=24.0, lounge=24.8, study=24.0, powers={"living": 130})
+        self.assertEqual(self.trace()["uncertain_zones"], [])
+        self.assertEqual(state["commands"][-1]["room"], "living")
+        self.assertEqual(state["commands"][-1]["purpose"], "cascade_boost")
+        # Next cycle settles proxy_echo and clears command_failures completely.
+        state = self.run_cycle(20, bed=24.0, lounge=24.8, study=24.0, powers={"living": 130})
+        self.assertEqual(state["commands"][-1]["status"], "proxy_echo")
+        self.assertEqual(state.get("command_failures", {}), {})
+
+    def test_consecutive_command_failures_escalate_to_bounded_hold_without_starving_peers(self):
+        from urllib.error import HTTPError
+        self.scene(bed=("off", 25, 24.0, 1), lounge=("cool", 24, 24.8, 130), study=("off", 25, 24.0, 1))
+        self.run_cycle(bed=24.0, lounge=24.8, study=24.0, powers={"living": 130})
+        self.run_cycle(60, bed=24.0, lounge=24.8, study=24.0, powers={"living": 130})
+        err = HTTPError("http://fixture", 500, "timeout", {}, None)
+        # 1st failure -> 180 s backoff
+        self.h.now += 450
+        for r, deg in (("bedroom", 24.0), ("living", 24.8), ("study", 24.0)):
+            self.h.live[r]["temperature"] = deg
+            self.h.observe(r)
+        with patch.object(self.h, "request", side_effect=err):
+            state = self.h.snapshot()
+        self.assertEqual(state["command_failures"]["living"]["count"], 1)
+        self.assertEqual(state["command_failures"]["living"]["until"], self.h.now + 180)
+        # 2nd consecutive failure after 180 s -> 360 s backoff
+        self.h.now += 200
+        for r, deg in (("bedroom", 24.0), ("living", 24.8), ("study", 24.0)):
+            self.h.live[r]["temperature"] = deg
+            self.h.observe(r)
+        with patch.object(self.h, "request", side_effect=err):
+            state = self.h.snapshot()
+        self.assertEqual(state["command_failures"]["living"]["count"], 2)
+        self.assertEqual(state["command_failures"]["living"]["until"], self.h.now + 360)
+        # 3rd consecutive failure after 360 s -> 1800 s (30 min) bounded pause, STILL no permanent state["holds"]
+        self.h.now += 380
+        for r, deg in (("bedroom", 24.0), ("living", 24.8), ("study", 24.0)):
+            self.h.live[r]["temperature"] = deg
+            self.h.observe(r)
+        with patch.object(self.h, "request", side_effect=err):
+            state = self.h.snapshot()
+        self.assertEqual(state["holds"], {})
+        self.assertEqual(state["command_failures"]["living"]["count"], 3)
+        self.assertEqual(state["command_failures"]["living"]["until"], self.h.now + 1800)
+        # Once the 180 s command_uncertain_seconds window passes during lounge's 30-min hold,
+        # uncertain_zones MUST clear so study can start cooling and never bake!
+        self.run_cycle(200, bed=24.0, lounge=24.8, study=25.0, powers={"living": 130})
+        state = self.run_cycle(360, bed=24.0, lounge=24.8, study=25.1, powers={"living": 130})
+        self.assertEqual(self.trace()["uncertain_zones"], [])
+        self.assertEqual((state["commands"][-1]["room"], state["commands"][-1]["purpose"], state["commands"][-1]["value"]),
+                         ("study", "energy_start", "cool"))
+        # Lounge itself remains in bounded pause until the 30-min mark, then probes again.
+        self.assertFalse(self.h.snapshot()["holds"])
+
+    def test_late_echo_during_command_failure_reconciles_without_external_override(self):
+        from urllib.error import HTTPError
+        self.scene(bed=("off", 25, 24.0, 1), lounge=("cool", 24, 24.8, 130), study=("off", 25, 24.0, 1))
+        self.run_cycle(bed=24.0, lounge=24.8, study=24.0, powers={"living": 130})
+        self.run_cycle(60, bed=24.0, lounge=24.8, study=24.0, powers={"living": 130})
+        self.h.now += 450
+        for r, deg in (("bedroom", 24.0), ("living", 24.8), ("study", 24.0)):
+            self.h.live[r]["temperature"] = deg
+            self.h.observe(r)
+        with patch.object(self.h, "request", side_effect=HTTPError("http://fixture", 500, "timeout", {}, None)):
+            state = self.h.snapshot()
+        self.assertEqual(state["command_failures"]["living"]["count"], 1)
+        # 30 s later, the timed-out command (temperature -> 23) actually takes effect on the AC!
+        v = self.h.live["living"]
+        late_at = self.h.now + 20
+        v["signature"] = ("cool", 23, *v["signature"][2:])
+        v["adapter"].update(setpoint=23, updated_at=late_at)
+        state = self.run_cycle(30, bed=24.0, lounge=24.8, study=24.0, powers={"living": 130})
+        # Late echo is recorded as proxy_echo with its timestamp, so cascade_control respects boost_wait (480 s)
+        # and does NOT immediately stack 23 -> 22 C on the same cycle!
+        self.assertEqual(len(state["commands"]), 1)
+        self.assertEqual(state["commands"][0]["status"], "proxy_echo")
+        self.assertEqual(state["commands"][0]["proxy_at"], late_at)
+        self.assertEqual(state["baselines"]["living"], ["cool", 23, "auto"])
+        self.assertEqual(state.get("command_failures", {}), {})
+        self.assertEqual(state.get("external_overrides", {}), {})
+        self.assertEqual(self.trace()["uncertain_zones"], [])
+        # Still inside the 480 s boost wait -> must NOT stack another boost yet.
+        state = self.run_cycle(200, bed=24.0, lounge=24.8, study=24.0, powers={"living": 130})
+        self.assertEqual(len(state["commands"]), 1)
+        # Once 480 s passes after proxy_at with a fresh unimproved report -> now allowed to boost 23 -> 22 C.
+        state = self.run_cycle(360, bed=24.0, lounge=24.8, study=24.0, powers={"living": 130})
+        self.assertEqual([(c["room"], c["purpose"], c["value"]) for c in state["commands"]],
+                         [("living", "cascade_boost", 23), ("living", "cascade_boost", 22)])
+
+    def test_legacy_transient_failure_hold_auto_releases_while_keeping_crash_and_orphan_holds(self):
+        self.scene(bed=("off", 25, 24.0, 1), lounge=("cool", 24, 24.0, 140), study=("off", 25, 25.0, 1))
+        # Production upgrade scenario: known group "living" has legacy auto-written HTTP 500 hold + old unconfirmed cmd.
+        self.h.update_state(
+            holds={"living": "米家调用失败或未及时返回，已暂停复发", "bedroom": "发令结果未写入，已暂停复发"},
+            commands=[{
+                "room": "living", "kind": "temperature", "value": 23, "before": ["cool", 24, "auto"],
+                "sent_at": self.h.now - 3600, "status": "unconfirmed", "purpose": "cascade_boost",
+                "expected": ["cool", 23, "auto"], "followup": {}, "physical_verified": False,
+            }],
+        )
+        self.run_cycle(bed=24.0, lounge=24.0, study=25.0, powers={"living": 140})
+        self.run_cycle(60, bed=24.0, lounge=24.0, study=25.0, powers={"living": 140})
+        state = self.run_cycle(360, bed=24.0, lounge=24.0, study=25.1, powers={"living": 140})
+        # Legacy transient hold on "living" auto-released; crash hold on "bedroom" preserved; study starts cleanly!
+        self.assertNotIn("living", state["holds"])
+        self.assertIn("bedroom", state["holds"])
+        self.assertEqual(self.trace()["uncertain_zones"], [])
+        self.assertEqual((state["commands"][-1]["room"], state["commands"][-1]["purpose"], state["commands"][-1]["value"]),
+                         ("study", "energy_start", "cool"))
+        # Orphan lock group with legacy transient text MUST still fail closed (D-0014).
+        self.h.update_state(holds={"living_study": "伴侣回报超时或与指令不一致，已暂停复发"})
+        state = self.run_cycle(60, bed=24.0, lounge=24.0, study=25.1, powers={"living": 140})
+        self.assertIn("living_study", state["holds"])
+
+    def test_peer_falling_inside_comfort_band_does_not_trigger_slope_extrapolated_veto_off(self):
+        # Exact regression for 2026-12-03 01:29-01:32 incident:
+        # Lounge falls 24.4 -> 24.1 -> 23.7 C (-0.3 C, steep 2-point slope -0.40 C/10m -> old extrapolated 0.703 C > 0.7 C).
+        # Because lounge is still well inside comfort_band (+/-0.7 C), neither study nor bedroom may be eased or shut off!
+        self.scene(bed=("cool", 26, 23.6, 30), lounge=("cool", 24, 24.4, 180), study=("cool", 25, 24.1, 120))
+        self.h.auto_echo = True
+        self.h.live["bedroom"]["signature"] = ("cool", 26, "auto", "auto", 23, "标准", False)
+        self.run_cycle(bed=23.6, lounge=24.4, study=24.1, powers={"bedroom": 30, "living": 180, "study": 120})
+        self.h.update_state(manual_holds={"living": "operator_simulating_uncontrolled_lounge"})
+        self.run_cycle(300, bed=23.6, lounge=24.1, study=24.1, powers={"bedroom": 30, "living": 180, "study": 120})
+        state = self.run_cycle(300, bed=23.6, lounge=23.7, study=24.1, powers={"bedroom": 30, "living": 180, "study": 120})
+        # Neither study nor bedroom is falsely flagged or shut off; bedroom can even ignite to cool itself.
+        self.assertEqual(self.trace()["risks"]["study"], [])
+        self.assertEqual(self.trace()["risks"]["bedroom"], [])
+        self.assertEqual([c for c in state["commands"] if c["room"] == "study"], [])
+        self.assertFalse(any(c["purpose"] == "energy_off" for c in state["commands"]))
+        self.assertEqual(self.status("study"), "cascade_cruise_hold")
+        # Once lounge genuinely crosses past comfort_band (23.2 C = -0.8 C), peer_comfort_risk DOES trigger peer ease!
+        state = self.run_cycle(300, bed=23.6, lounge=23.2, study=24.1, powers={"bedroom": 30, "living": 180, "study": 120})
+        if not any(c["room"] == "study" for c in state["commands"]):
+            state = self.run_cycle(20, bed=23.6, lounge=23.2, study=24.1, powers={"bedroom": 30, "living": 180, "study": 120})
+        self.assertTrue(any(r["reason"] == "peer_comfort_risk" for r in self.trace()["risks"]["study"]))
+        self.assertEqual([(c["room"], c["purpose"], c["value"]) for c in state["commands"] if c["room"] == "study"],
+                         [("study", "cascade_peer_ease", 26)])
 
 
 if __name__ == "__main__":

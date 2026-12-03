@@ -233,7 +233,10 @@ class GentleRecoveryTests(unittest.TestCase):
                         state=h.snapshot()
                         self.assertEqual(call.call_count,1)
                     self.assertEqual(state["commands"][-1]["status"],"unconfirmed")
-                    self.assertIn("bedroom",h.snapshot()["holds"])
+                    next_state=h.snapshot()
+                    self.assertEqual(next_state["holds"],{})
+                    self.assertEqual(next_state["command_failures"]["bedroom"]["count"],1)
+                    self.assertEqual(call.call_count,1)
                 else:
                     state=h.snapshot()
                     self.assertEqual(state["commands"][-1]["status"],"accepted")
