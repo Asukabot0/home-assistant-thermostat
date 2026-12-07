@@ -8,7 +8,7 @@ from topology import report_time
 
 VACANT_SECONDS = 1800
 MAX_POLL_GAP = 120
-MAX_REPORT_AGE = 7200
+MAX_MOTION_REPORT_AGE = 7200
 
 
 def presence(zone, topology, inputs, memory, now):
@@ -18,12 +18,19 @@ def presence(zone, topology, inputs, memory, now):
         if not sensor.get("enabled", True):
             continue
         row = inputs.get(sensor["entity"], {})
-        try:
-            reported = report_time(row, row.get("last_updated"))
-        except (ValueError, TypeError, OverflowError):
-            reported = None
-        state = row.get("state") if reported is not None and isfinite(reported) and 0 <= now-reported <= MAX_REPORT_AGE else None
-        readings.append((state, row.get("last_changed"), sensor.get("kind") in {"mmwave", "combined"}))
+        state = row.get("state")
+        reliable = sensor.get("kind") in {"mmwave", "combined"}
+        if not reliable:
+            # A motion event is evidence of recent presence, not a latched state.
+            try:
+                reported = report_time(row, row.get("last_updated"))
+            except (ValueError, TypeError, OverflowError):
+                reported = None
+            if reported is None or not isfinite(reported) or not 0 <= now-reported <= MAX_MOTION_REPORT_AGE:
+                state = None
+        # A successful HA read of a stateful detector stays valid until an
+        # explicit transition or unavailability, even without repeated reports.
+        readings.append((state, row.get("last_changed"), reliable))
     # Motion alone can establish presence, but cannot establish vacancy.
     capable = any(reliable for _, _, reliable in readings)
     if any(state == "on" for state, _, _ in readings):
