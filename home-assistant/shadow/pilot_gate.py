@@ -175,6 +175,7 @@ def room_feedback(request, room):
             "adapter": {"mode": mode, "setpoint": setpoint, "power": power["state"], "from_power_s": power_age, "power_report_at": power_report_at,
                         "power_state_updated_at": datetime.fromisoformat(power["last_updated"]).timestamp(),
                         "modes": adapter["attributes"].get("hvac_modes", []),
+                        "fan_modes": adapter["attributes"].get("fan_modes", []),
                         "updated_at": datetime.fromisoformat(adapter["last_updated"]).timestamp(),
                         "last_mode_change": datetime.fromisoformat(adapter["last_changed"]).timestamp()}}
 

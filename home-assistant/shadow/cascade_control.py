@@ -11,7 +11,7 @@ Architecture:
 - Whole-house coordination enforces only two physical safety constraints:
   1. Coupled zones (or all zones when `opposite_operation` is disabled) cannot actively
      drive opposite thermal directions simultaneously.
-  2. Coupled peer comfort risk vetoes further output toward an adverse neighbor.
+  2. Peer comfort risk is diagnostic only when occupied-fan control is enabled.
 """
 from math import inf
 
@@ -22,6 +22,7 @@ from pilot_gate import credible_output, current_power_evidence
 from service import POWER_REPORT_GAP_SECONDS, compressor_cutoff
 from topology import fingerprint, sensor_reading, zone_target
 import zone_model
+from presence_control import fan_quiet, presence
 from zone_control import (
     DIRECTION,
     add_points,
@@ -91,16 +92,20 @@ def compatible_opposite(room, mode, peer, peer_mode, topology):
     return not coupled(home_a, home_b, topology)
 
 
-def cascade_exit_wait(room, direction, now, live, readings, state, topology, policy):
+def cascade_exit_wait(room, direction, now, live, readings, state, topology, policy, configurations=None):
     """Require verified low-power shutdown (and post-stop reports on handoff) from incompatible parked peers."""
     for peer, parked in state.get("parked", {}).items():
-        if peer == room or peer not in live or live[peer]["adapter"]["mode"] != "off":
+        if peer == room or peer not in live or live[peer]["adapter"]["mode"] not in {"off", "fan_only"}:
             continue
         prev_mode = parked.get("mode")
         if prev_mode not in ACTIVE or compatible_opposite(room, direction, peer, prev_mode, topology):
             continue
-        quiet = quiet_power(now, live[peer], readings.get(peer, {}), policy["lower_output_observe_seconds"],
-                            after=parked["off_at"])
+        if live[peer]["adapter"]["mode"] == "fan_only":
+            quiet = fan_quiet(now, live[peer], readings.get(peer, {}), (configurations or {}).get(peer, {}),
+                              policy, policy["lower_output_observe_seconds"], after=parked["off_at"])
+        else:
+            quiet = quiet_power(now, live[peer], readings.get(peer, {}), policy["lower_output_observe_seconds"],
+                                after=parked["off_at"])
         if not quiet:
             return True
         if parked.get("handoff"):
@@ -429,6 +434,9 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
     """Coordinate independent room cascade loops with coupled safety constraints."""
     local = state.setdefault("closed_loop", {})
     units = topology["actuators"]
+    fan_policy = topology.get("occupied_fan", False)
+    occupancy = ({z: presence(z, topology, inputs, local.setdefault("presence", {}).setdefault(z, {}), now)
+                  for z in topology["zones"]} if fan_policy else {})
     actions = [a for a in state["commands"] if a["status"] == "proxy_echo" and a["room"] in units]
     zones, environment = observe_zones(topology, live, inputs, local, actions, paused, now, policy, readings)
     try:
@@ -470,7 +478,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 and zones[key]["direction"] in live[room]["adapter"]["modes"]):
             risks = coupled_peer_risk(room, zones[key]["direction"], zones, topology, policy)
             own_critical = abs(zones[key]["error"]) >= policy["comfort_band"] - TEMP_EPSILON
-            if own_critical or not any(r["reason"] != "peer_near_boundary" for r in risks):
+            if fan_policy or own_critical or not any(r["reason"] != "peer_near_boundary" for r in risks):
                 feasible[key] = [room]
             else:
                 feasible[key] = []
@@ -537,7 +545,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
             "bands": power.get("bands"), "served_zone": home,
         }
 
-        own = next((a for a in reversed(actions) if a["room"] == room), None)
+        own = next((a for a in reversed(actions) if a["room"] == room and a["kind"] != "fan"), None)
         trace["observations_after"][room] = {
             "zone_report": local_zone["at"],
             "last_increase": own["proxy_at"] if own else None,
@@ -590,19 +598,43 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
 
         rank = (round(-abs(local_zone.get("error") or 0.0), 3), unit.get("priority", 0), room)
 
-        if mode == "off":
+        if mode == "off" or (fan_policy and mode == "fan_only"):
             cascade_trace[room] = {"effort": "off", "power_state": power_state, "compressor_running": False}
             desired = local_zone["direction"] if home in winners else None
             incompatible_peers = [
                 p for p, m in modes.items() if p != room and desired in ACTIVE
                 and not compatible_opposite(room, desired, p, m, topology)
             ]
-            waiting_exit = bool(desired in ACTIVE and cascade_exit_wait(room, desired, now, live, readings, state, topology, policy))
+            waiting_exit = bool(desired in ACTIVE and cascade_exit_wait(room, desired, now, live, readings, state, topology, policy, configurations))
             if (desired in ACTIVE and room in state["parked"] and desired in adapter["modes"]
                     and home not in uncertain and not local_zone["report_overdue"]
                     and not incompatible_peers and not waiting_exit):
-                candidates.append((4, rank, room, "mode", desired, "energy_start"))
-                reasons[room] = "cascade_start"
+                parked = state["parked"][room]
+                if mode == "fan_only" and parked.get("mode") != desired:
+                    candidates.append((4, rank, room, "mode", "off", "fan_reversal_checkpoint"))
+                    reasons[room] = "fan_reversal_checkpoint"
+                else:
+                    candidates.append((4, rank, room, "mode", desired, "energy_start"))
+                    reasons[room] = "cascade_start"
+            elif fan_policy and home not in uncertain and not local_zone["report_overdue"]:
+                if mode == "off" and occupancy[home] == "occupied" and "fan_only" in adapter["modes"]:
+                    parked = state["parked"].get(room, {})
+                    if not parked.get("handoff"):
+                        candidates.append((5, rank, room, "mode", "fan_only", "occupied_fan"))
+                        reasons[room] = "occupied_fan"
+                    elif not any(zones[w]["direction"] != parked["mode"] and
+                                 not compatible_opposite(home_unit[w], zones[w]["direction"], room, parked["mode"], topology)
+                                 and modes.get(home_unit[w]) != zones[w]["direction"] for w in winners):
+                        if quiet_power(now, live[room], row, policy["lower_output_observe_seconds"], after=parked["off_at"]):
+                            candidates.append((5, rank, room, "mode", "fan_only", "occupied_fan"))
+                            reasons[room] = "occupied_fan"
+                elif mode == "fan_only" and occupancy[home] == "vacant":
+                    candidates.append((5, rank, room, "mode", "off", "vacant_fan_off"))
+                    reasons[room] = "vacant_fan_off"
+                elif mode == "fan_only" and occupancy[home] == "occupied" and room in state.get("fan_restore", {}):
+                    if "低" in adapter.get("fan_modes", ()) and live[room]["signature"][2] != "低":
+                        candidates.append((6, rank, room, "fan", "低", "occupied_fan_low"))
+                        reasons[room] = "occupied_fan_low"
             else:
                 reasons[room] = (
                     "unconfirmed_influencing_equipment" if home in uncertain else
@@ -656,14 +688,17 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 else:
                     reasons[room] = "ease_within_minimum_runtime"
             else:
-                candidates.append((0, rank, room, "mode", "off", off_purpose))
+                to_fan = (fan_policy and off_purpose == "energy_off" and occupancy[home] != "vacant"
+                          and "fan_only" in adapter["modes"] and home not in uncertain)
+                candidates.append((0, rank, room, "mode", "fan_only" if to_fan else "off",
+                                   "occupied_fan" if to_fan else off_purpose))
                 reasons[room] = stop_reason
 
         if blocks_needed:
             stop_or_min_run_ease("exit_contrary_or_risky_output", off_purpose="cascade_handoff_off")
             continue
 
-        if red_risk:
+        if red_risk and not fan_policy:
             if output[room]:
                 if since_own < policy["reduction_wait_seconds"]:
                     reasons[room] = "wait_new_local_feedback_after_reduction"
@@ -687,12 +722,21 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 reasons[room] = "wait_verified_output_or_off_proof"
             continue
 
+        if (fan_policy and effort == "idle" and not comp_running and fresh_power
+                and fan_elapsed >= policy["lower_output_observe_seconds"]
+                and occupancy[home] != "vacant" and "fan_only" in adapter["modes"]
+                and home not in uncertain and since_mode >= policy["min_run_seconds"]):
+            candidates.append((2, rank, room, "mode", "fan_only", "occupied_fan"))
+            reasons[room] = "occupied_fan"
+            continue
+
         # Idle fan-only shutdown: stop cleanly once compressor has been inactive for ease_hold_idle_seconds
         # and the zone has no active deviation in this mode's direction.
         if (not comp_running and effort == "idle"
                 and deficit <= policy["tracking_band"] + TEMP_EPSILON
                 and not (local_zone["qualified"] and local_zone["direction"] == mode)
-                and now - idle_since >= idle_off_s and since_mode >= policy["min_run_seconds"]):
+                and now - idle_since >= idle_off_s and since_mode >= policy["min_run_seconds"]
+                and (not fan_policy or occupancy[home] == "vacant")):
             candidates.append((2, rank, room, "mode", "off", "energy_off"))
             reasons[room] = "cascade_idle_off"
             continue
@@ -719,7 +763,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
             p for p, m in modes.items() if p != room
             and not compatible_opposite(room, mode, p, m, topology)
         ]
-        waiting_exit = cascade_exit_wait(room, mode, now, live, readings, state, topology, policy)
+        waiting_exit = cascade_exit_wait(room, mode, now, live, readings, state, topology, policy, configurations)
         zone_uncertain = home in uncertain
         ignite_wait = setting(policy, "cascade_heat_ignite_wait_seconds" if mode == "heat" else "cascade_ignite_wait_seconds")
 

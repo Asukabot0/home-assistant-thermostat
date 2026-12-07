@@ -79,6 +79,8 @@ class DispatchTests(unittest.TestCase):
                 mode = fields["hvac_mode"]
                 setting = None if mode == "off" else 27
                 v["adapter"]["last_mode_change"] = self.now
+            elif "fan_mode" in fields:
+                fan = fields["fan_mode"]
             else:
                 setting = fields["temperature"]
             v["signature"] = (mode, setting, fan, *rest)

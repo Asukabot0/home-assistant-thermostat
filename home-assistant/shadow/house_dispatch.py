@@ -44,6 +44,7 @@ def final_gate(candidate, now, live, readings, connected, state, configurations,
     shadow = readings[room]
     mode, setpoint, _, _, target, _, _ = feedback["signature"]
     group = lock_group_for(room, topology)
+    fan_policy = topology is not None and topology.get("occupied_fan", False)
     known_groups = {lock_group_for(r, topology) for r in live}
     if any(key not in known_groups for key in state["holds"]):
         return "存在未归属当前锁组的暂停记录，已暂停发令"
@@ -51,6 +52,7 @@ def final_gate(candidate, now, live, readings, connected, state, configurations,
             or feedback["native_authorized"] is not False or group in state["holds"]
             or not shadow["witness"] == "matched" or not shadow["followup_complete"]
             or room in state["manual_holds"]
+            or (fan_policy and mode == "off" and state.get("manual_off", {}).get(room))
             or now < state.get("external_overrides", {}).get(room, {}).get("until", 0)
             or now < max(state.get("start_failures", {}).get(room, {}).get(k, 0) for k in ("retry_at", "hold_until"))
             or list(feedback["signature"][:3]) != state["baselines"][room]):
@@ -66,7 +68,7 @@ def final_gate(candidate, now, live, readings, connected, state, configurations,
             return "设备所在区域已暂停或观测失效"
         if kind == "temperature" and mode not in ACTIVE:
             return "当前模式不能调温"
-        if kind == "mode" and value not in {*ACTIVE, "off"}:
+        if kind == "mode" and value not in (*ACTIVE, "off", *(("fan_only",) if fan_policy else ())):
             return "无效运行模式"
         stronger = (kind == "mode" and value in ACTIVE or kind == "temperature" and
                     purpose != "initial_safety_easing" and increases_output(mode, setpoint, value))
@@ -80,7 +82,7 @@ def final_gate(candidate, now, live, readings, connected, state, configurations,
             if trace and trace.get("cascade") is not None:
                 from cascade_control import cascade_exit_wait, compatible_opposite
                 direction = value if kind == "mode" else mode
-                if cascade_exit_wait(room, direction, now, live, readings, state, topology, policy):
+                if cascade_exit_wait(room, direction, now, live, readings, state, topology, policy, configurations):
                     return "等待相反设备实测低耗和退出后反馈"
                 scope = trace["action_scopes"].get(room)
                 owners = {trace["owner"], *trace.get("co_owners", ())}
@@ -102,7 +104,7 @@ def final_gate(candidate, now, live, readings, connected, state, configurations,
                        for unit, m in modes.items() if unit != room):
                     return "等待相反输出有序退出"
                 own_critical = abs(local["target"] - local["measured"]) >= policy["comfort_band"] - TEMP_EPSILON
-                if not own_critical and any(r["reason"] == "peer_comfort_risk" for r in trace.get("risks", {}).get(room, ())):
+                if not fan_policy and not own_critical and any(r["reason"] == "peer_comfort_risk" for r in trace.get("risks", {}).get(room, ())):
                     return "邻区存在舒适越界风险，暂缓加码"
             else:
                 if (plan and plan["phase"] != "serve" or exit_wait(room,value if kind=="mode" else mode,now,live,readings,state,policy)):
@@ -124,6 +126,17 @@ def final_gate(candidate, now, live, readings, connected, state, configurations,
         if power_endpoint := shadow.get("live_power_endpoint"):
             if power_endpoint != feedback["adapter"].get("power_report_at"):
                 return "实时功率证据与当前末端不一致"
+    if kind == "fan":
+        adapter = feedback["adapter"]
+        restore = state.get("fan_restore", {}).get(room)
+        if (not fan_policy or value not in adapter.get("fan_modes", ()) or not restore
+                or topology["actuators"][room]["zone"] in trace.get("uncertain_zones", ())):
+            return "等待已验证的风速能力"
+        if purpose == "occupied_fan_low" and mode == "fan_only":
+            return None if value == "低" else "送风风速不匹配"
+        if purpose == "restore_thermal_fan" and mode in ACTIVE:
+            return None if value == restore else "冷热风速恢复状态已变化"
+        return "当前模式不允许自动调风速"
     plan = state.get("gentle") if topology is None else None
     optional = purpose == "gentle_temperature" or (purpose in {"energy_start", "reversal_initial"} and plan is not None)
     if optional:
@@ -171,7 +184,25 @@ def final_gate(candidate, now, live, readings, connected, state, configurations,
     adapter = feedback["adapter"]
     if value not in adapter["modes"]:
         return "等待本机模式能力和连续有效功率报告"
+    if fan_policy and value == "fan_only":
+        if purpose != "occupied_fan" or mode not in {*ACTIVE, "off"}:
+            return "送风指令不匹配当前阶段"
+        if mode in ACTIVE:
+            return "等待本机最短运行时间" if now - adapter["last_mode_change"] < policy["min_run_seconds"] else None
+        from presence_control import fan_quiet
+        if not state["parked"].get(room) or not fan_quiet(
+                now, feedback, shadow, configurations[room], policy,
+                policy["lower_output_observe_seconds"], after=adapter["last_mode_change"]):
+            return "等待已确认的停机状态和压缩机低耗"
+        return None
     if value == "off":
+        if fan_policy and mode == "fan_only":
+            from presence_control import fan_quiet
+            if (purpose not in {"vacant_fan_off", "fan_reversal_checkpoint"} or
+                    not fan_quiet(now, feedback, shadow, configurations[room], policy,
+                                  policy["lower_output_observe_seconds"], after=adapter["last_mode_change"])):
+                return "等待纯送风后的独立压缩机低耗证据"
+            return None if shadow.get("reversal_low_cutoff") is not None else "缺少可安全恢复的本地停机低耗参考"
         if shadow.get("reversal_low_cutoff") is None:
             return "缺少可安全恢复的本地停机低耗参考"
         if now - adapter["last_mode_change"] < policy["min_run_seconds"]:
@@ -182,6 +213,13 @@ def final_gate(candidate, now, live, readings, connected, state, configurations,
         if peer_mode not in {value, "off", "fan_only"}:
             return "等待相反或未知模式退出"
     parked = state["parked"].get(room)
+    if fan_policy and mode == "fan_only":
+        from presence_control import fan_quiet
+        if (not parked or parked["mode"] != value or not fan_quiet(
+                now, feedback, shadow, configurations[room], policy, policy["min_off_seconds"],
+                after=max(parked["off_at"], adapter["last_mode_change"]))):
+            return "等待纯送风期间独立低耗证据；反向必须经过实停"
+        return None
     proof = shadow.get("power_evidence") or {}
     low = shadow.get("reversal_low_cutoff")
     last = proof.get("last_report")

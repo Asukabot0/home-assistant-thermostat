@@ -221,10 +221,21 @@ def reconcile_report(state, room, values, now):
         return
     overrides[room] = {"at": now, "until": now + reconcile_setting("external_override_seconds"),
                        "previous": previous, "reported": signature}
+    occupied_fan = TOPOLOGY is not None and TOPOLOGY.get("occupied_fan")
+    if occupied_fan:
+        state.get("fan_restore", {}).pop(room, None)
     if signature[0] == "off":
-        park_from_report(state, room, values, previous[0] if previous[0] in ACTIVE else "off")
+        prior = parked.get(room, {})
+        park_from_report(state, room, values, previous[0] if previous[0] in ACTIVE else prior.get("mode", "off"),
+                         prior.get("started_at") if previous[0] == "fan_only" else None)
+        if occupied_fan:
+            state.setdefault("manual_off", {})[room] = True
     else:
-        parked.pop(room, None)
+        state.get("manual_off", {}).pop(room, None)
+        if occupied_fan and signature[0] == "fan_only" and previous[0] != "fan_only":
+            park_from_report(state, room, values, previous[0] if previous[0] in ACTIVE else "off")
+        elif not occupied_fan or signature[0] != "fan_only":
+            parked.pop(room, None)
         if signature[0] in ACTIVE:
             failures.pop(room, None)
     audit("external_override", room=room, previous=previous, reported=signature, until=overrides[room]["until"])
@@ -278,7 +289,8 @@ def settle(state, live, now, *, trial=True):
         elif action["status"] == "accepted":
             mode, setpoint, _ = signature
             echoed = (signature == tuple(action["expected"]) if action["kind"] == "temperature" else
-                      mode == action["value"] and (mode == "off" or numeric(setpoint) is not None and 16 <= setpoint <= 30))
+                      mode == action["before"][0] and signature[2] == action["value"] if action["kind"] == "fan" else
+                      mode == action["value"] and (mode in {"off", "fan_only"} or numeric(setpoint) is not None and 16 <= setpoint <= 30))
             if echoed and action["sent_at"]-1 <= values["adapter"]["updated_at"] <= action["sent_at"]+ECHO_TIMEOUT:
                 action.update(status="proxy_echo", proxy_at=values["adapter"]["updated_at"])
                 state["baselines"][room] = list(signature)
@@ -293,6 +305,18 @@ def settle(state, live, now, *, trial=True):
                         "mode": action["before"][0], "started_at": action["before_mode_at"]}
                     if action["purpose"] in {"handoff_off", "cascade_handoff_off"}:
                         state["parked"][room]["handoff"] = True
+                elif action["purpose"] in {"occupied_fan", "vacant_fan_off", "fan_reversal_checkpoint"}:
+                    parked = state.setdefault("parked", {})
+                    prior = parked.get(room, {})
+                    previous_mode = action["before"][0]
+                    if (action["purpose"] == "occupied_fan" and action["before"][2]
+                            and action["before"][2] != "低"):
+                        state.setdefault("fan_restore", {}).setdefault(room, action["before"][2])
+                    parked[room] = dict(prior, off_at=action["proxy_at"],
+                                        mode=previous_mode if previous_mode in ACTIVE else prior.get("mode", "off"),
+                                        started_at=action["before_mode_at"] if previous_mode in ACTIVE else prior.get("started_at", action["proxy_at"]))
+                elif action["purpose"] == "restore_thermal_fan":
+                    state.get("fan_restore", {}).pop(room, None)
                 elif action["purpose"] == "energy_start":
                     state.setdefault("parked", {}).pop(room, None)
                 _, batch = transition_for(state, room)
@@ -414,11 +438,16 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
         mode, setpoint, fan, requested, target, preset, native_on = values["signature"]
         power = numeric(values["adapter"]["power"])
         yielding = yielded(state, room, now)
-        hold = state["holds"].get(group(room)) or orphan_reason or manual.get(room) or yielding
+        fan_policy = TOPOLOGY is not None and TOPOLOGY.get("occupied_fan")
+        if fan_policy and mode == "fan_only" and room not in pending and room not in parked:
+            park_from_report(state, room, values, "off")
+        hold = (state["holds"].get(group(room)) or orphan_reason or manual.get(room) or yielding or
+                ("手动关机，等待人工重新开机" if fan_policy and mode == "off" and state.get("manual_off", {}).get(room) else None))
         ready[room] = (room in connected and not hold and room not in pending
                        and requested == "auto" and preset == "标准" and native_on is False
                        and values["native_authorized"] is False and power is not None and 0 <= power <= 10000
                        and ((mode == "off" and room in parked)
+                            or (fan_policy and mode == "fan_only" and room in parked)
                             or (mode in ACTIVE and numeric(setpoint) is not None and 16 <= setpoint <= 30)))
         details[room] = {"room_c": numeric(values["temperature"]), "target_c": target, "mode_reported": mode,
                          "setpoint_reported": setpoint, "power_w": power, "ready": ready[room],
@@ -775,7 +804,9 @@ def cycle(call):
         audit("cycle", outcome="permit_revoked", assessment=trace, verification=verification,
               proposed=selection, final=None, command_at=sent, rooms=checked, gentle_exits=[ended] if ended else [])
         return
-    service, field = ("set_temperature", "temperature") if kind == "temperature" else ("set_hvac_mode", "hvac_mode")
+    service, field = {"temperature": ("set_temperature", "temperature"),
+                      "fan": ("set_fan_mode", "fan_mode"),
+                      "mode": ("set_hvac_mode", "hvac_mode")}[kind]
     audit("cycle", outcome="dispatch", assessment=trace, verification=verification, final=selection,
           command_at=sent, rooms=checked)
     try:

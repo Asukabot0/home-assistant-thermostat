@@ -26,6 +26,8 @@ def read_topology(path, rooms):
 def configure(definition, rooms):
     if definition["schema"] != 1 or not definition["observation_version"]:
         raise ValueError("Unsupported topology schema or missing observation version")
+    if "occupied_fan" in definition and type(definition["occupied_fan"]) is not bool:
+        raise ValueError("occupied_fan must be boolean")
     sensors = definition["sensors"]
     zones = definition["zones"]
     actuators = definition["actuators"]
@@ -129,7 +131,18 @@ def extra_inputs(request, topology):
                 if s.get("enabled", True) and "entity" in s and s["role"] != "occupancy"}
     entities.update(z["target"]["entity"] for z in topology["zones"].values() if "entity" in z["target"])
     entities.update(z["pause_entity"] for z in topology["zones"].values() if z.get("pause_entity"))
-    return {entity: safe_state(request, entity) for entity in sorted(entities)}
+    results = {entity: safe_state(request, entity) for entity in sorted(entities)}
+    if topology.get("occupied_fan"):
+        for zone in topology["zones"].values():
+            for key in zone.get("occupancy", ()):
+                sensor = topology["sensors"][key]
+                if not sensor.get("enabled", True) or sensor["entity"] in results:
+                    continue
+                try:
+                    results[sensor["entity"]] = safe_state(request, sensor["entity"])
+                except (OSError, ValueError):
+                    results[sensor["entity"]] = {}
+    return results
 
 
 def sensor_reading(sensor, live, inputs, now):
