@@ -762,7 +762,7 @@ def cycle(call):
     checked, confirmed = assess(refreshed, state, time(), trial=trial, isolated=isolated, trace=verification,
                                 inputs=refreshed_inputs, paused=paused)
     scope_key = lambda t: tuple((t.get("action_scopes", {}).get(room) or {}).get(k)
-                                for k in ("zone", "target", "definition", "source_version", "handoff_at", "handoff_phase"))
+                                for k in ("zone", "target", "definition", "source_version", "handoff_at", "handoff_phase", "vacant_tracking_band_c"))
     if selection != confirmed or scope_key(trace) != scope_key(verification) or read_permit(time()) != permit:
         if selection == confirmed:
             ended = cancel_gentle(state, time(), "permit_inactive")

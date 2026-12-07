@@ -28,6 +28,10 @@ def configure(definition, rooms):
         raise ValueError("Unsupported topology schema or missing observation version")
     if "occupied_fan" in definition and type(definition["occupied_fan"]) is not bool:
         raise ValueError("occupied_fan must be boolean")
+    if "vacant_tracking_band_c" in definition:
+        band = definition["vacant_tracking_band_c"]
+        if (not definition.get("occupied_fan") or type(band) not in {int, float} or not 0.4 <= band <= 3.0):
+            raise ValueError("vacant_tracking_band_c requires occupied_fan and a sensible temperature band")
     sensors = definition["sensors"]
     zones = definition["zones"]
     actuators = definition["actuators"]

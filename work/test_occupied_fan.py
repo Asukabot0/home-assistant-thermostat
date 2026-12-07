@@ -131,3 +131,48 @@ class TestFanCycle(TestCase):
         self.assertNotIn(("bedroom", "vacant_fan_off", "off"), self.c.commands(state))
         state = self.c.run_cycle(60, powers={"bedroom": 31})
         self.assertIn(("bedroom", "vacant_fan_off", "off"), self.c.commands(state))
+
+    def enable_setback(self):
+        self.c.raw_topology["vacant_tracking_band_c"] = 1.5
+        configured = base.configure(self.c.raw_topology, self.c.rooms)
+        self.assertEqual(self.c.topology["action_versions"], configured["action_versions"])
+        self.enterContext(patch.object(pilot, "TOPOLOGY", configured))
+        self.presence = "vacant"
+        self.enterContext(patch.object(base.cascade_control, "presence",
+            side_effect=lambda z, *_: self.presence if z == "sleep" else "unknown"))
+
+    def test_vacancy_band_preserves_target_and_allows_recovery_outside(self):
+        self.enable_setback()
+        self.scene(bed=("off", 25, 25.5, 1))
+        self.c.run_cycle(bed=25.5)
+        state = self.c.run_cycle(360, bed=25.5)
+        self.assertEqual(state["commands"], [])
+        self.assertEqual(self.c.trace()["zones"]["sleep"]["target"], 24.0)
+        self.assertEqual(self.c.trace()["action_scopes"]["bedroom"]["vacant_tracking_band_c"], 1.5)
+        self.c.run_cycle(360, bed=25.7)
+        state = self.c.run_cycle(360, bed=25.7)
+        self.assertIn(("bedroom", "energy_start", "cool"), self.c.commands(state))
+
+    def test_occupied_or_unknown_restores_normal_band(self):
+        for returned in ("occupied", "unknown"):
+            with self.subTest(returned=returned):
+                if not hasattr(self, "presence"):
+                    self.enable_setback()
+                self.presence = "vacant"
+                self.h.journal.unlink(missing_ok=True)
+                self.h.calls.clear()
+                self.h.now = base.fixture.NOW
+                self.scene(bed=("off", 25, 24.9, 1))
+                self.c.run_cycle(bed=24.9)
+                self.c.run_cycle(360, bed=24.9)
+                self.presence = returned
+                state = self.c.run_cycle(360, bed=24.9)
+                self.assertNotIn("vacant_tracking_band_c", self.c.trace()["action_scopes"]["bedroom"])
+                self.assertIn(("bedroom", "energy_start", "cool"), self.c.commands(state))
+
+    def test_active_room_yields_inside_vacancy_band(self):
+        self.enable_setback()
+        self.scene(bed=("cool", 25, 25.1, 190))
+        state = self.c.run_cycle(bed=25.1)
+        self.assertIn(("bedroom", "energy_off", "off"), self.c.commands(state))
+        self.assertEqual(self.c.status("bedroom"), "vacant_setback_satisfied")

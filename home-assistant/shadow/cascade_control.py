@@ -259,7 +259,7 @@ def track_zone(row, observation, target, slope, estimate, paused, now, policy):
     return result
 
 
-def observe_zones(topology, live, inputs, local, actions, paused, now, policy, readings):
+def observe_zones(topology, live, inputs, local, actions, paused, now, policy, readings, *, vacant_zones=()):
     """Build single-source-of-truth zone states and keep shadow zone_model updated without control coupling."""
     by_sensor = {key: sensor_reading(s, live, inputs, now) for key, s in topology["sensors"].items()
                  if s.get("enabled", True) and s.get("role") != "occupancy"}
@@ -315,7 +315,18 @@ def observe_zones(topology, live, inputs, local, actions, paused, now, policy, r
             learning["state"]["zones"].pop(key, None)
             learning["state"].setdefault("errors", {})[key] = {"at": now, "error": type(error).__name__}
             modeled = {"forecast": None, "ready": False, "hold": "model_error", "use": False}
-        result = track_zone(memory, ref, target, slope, forecast, is_paused, now, scoped_policy)
+        band = topology["vacant_tracking_band_c"] if key in vacant_zones else None
+        zone_policy = scoped_policy
+        if memory.get("vacant_band") != band:
+            memory.pop("recovery", None)
+            if band is None:
+                memory.pop("vacant_band", None)
+            else:
+                memory["vacant_band"] = band
+        if band is not None:
+            zone_policy = dict(scoped_policy, tracking_band=band,
+                               tracking_bands={"heat": band, "cool": band})
+        result = track_zone(memory, ref, target, slope, forecast, is_paused, now, zone_policy)
         result.update(
             key=key, source_version=identity, observation_definition=definition, source=ref["source"],
             primary=zone["primary"], primary_reading=primary, inputs=sensors,
@@ -438,7 +449,10 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
     occupancy = ({z: presence(z, topology, inputs, local.setdefault("presence", {}).setdefault(z, {}), now)
                   for z in topology["zones"]} if fan_policy else {})
     actions = [a for a in state["commands"] if a["status"] == "proxy_echo" and a["room"] in units]
-    zones, environment = observe_zones(topology, live, inputs, local, actions, paused, now, policy, readings)
+    vacant_zones = ({key for key, value in occupancy.items() if value == "vacant"}
+                    if "vacant_tracking_band_c" in topology else set())
+    zones, environment = observe_zones(topology, live, inputs, local, actions, paused, now, policy, readings,
+                                      vacant_zones=vacant_zones)
     try:
         learned = zone_model.influence(local.get("model"), topology, policy)
         model_summary = zone_model.summary(local.get("model"), zones, learned, policy, topology)
@@ -540,6 +554,8 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
         scopes[room] = allocation_scope(room, home, zones, environment, topology)
         scopes[room]["mode"] = local_zone["direction"] if mode == "off" else mode
         scopes[room]["power_context"] = power.get("context")
+        if home in vacant_zones:
+            scopes[room]["vacant_tracking_band_c"] = topology["vacant_tracking_band_c"]
         trace["equipment"][room] = {
             "power_context": power.get("context"), "power_at": power.get("last_report"),
             "bands": power.get("bands"), "served_zone": home,
@@ -711,6 +727,16 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                         stop_or_min_run_ease("cascade_peer_veto_off")
                 else:
                     stop_or_min_run_ease("cascade_peer_veto_off")
+            else:
+                reasons[room] = "wait_verified_output_or_off_proof"
+            continue
+
+        # Setback removes the need to maintain the center of the original
+        # band. Do not change the thermostat setpoint or any reversal gates.
+        if (home in vacant_zones
+                and abs(local_zone["error"]) <= topology["vacant_tracking_band_c"] + TEMP_EPSILON):
+            if output[room] or quiet_power(now, live[room], row, policy["lower_output_observe_seconds"]):
+                stop_or_min_run_ease("vacant_setback_satisfied")
             else:
                 reasons[room] = "wait_verified_output_or_off_proof"
             continue
