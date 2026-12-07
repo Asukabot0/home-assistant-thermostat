@@ -146,6 +146,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--production", type=Path, required=True, help="directory containing compose.pilot.yaml and shadow/")
     parser.add_argument("--topology", type=Path, help="initial site observation/zone configuration, kept private")
+    parser.add_argument("--policy", type=Path, help="explicit site policy overlay; retained in the deployment backup")
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--commit")
     group.add_argument("--rollback", type=Path, help="backup directory printed by the preceding deployment")
@@ -182,6 +183,11 @@ def main():
     files = run("git", "ls-tree", "--name-only", "-r", commit, prefix, cwd=repo).decode().splitlines()
     bundle = {Path(file).name: run("git", "show", f"{commit}:{file}", cwd=repo) for file in files
               if file.endswith(".py") or file==prefix+"house_policy.json"}
+    if args.policy is not None:
+        site_policy = args.policy.read_bytes()
+        if not isinstance(json.loads(site_policy), dict):
+            raise ValueError("Site policy must be a JSON object")
+        bundle["house_policy.json"] = site_policy
     for name, data in bundle.items():
         if name.endswith(".py"):
             compile(data, name, "exec")
