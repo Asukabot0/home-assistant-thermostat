@@ -13,7 +13,7 @@ def iso(t):
 
 
 class TestPresence(TestCase):
-    def test_no_vacancy_from_unavailable_pir_stale_or_interrupted_polls(self):
+    def test_no_vacancy_from_unavailable_pir_or_interrupted_polls(self):
         topology = {"zones": {"z": {"occupancy": ["o"]}}, "sensors": {"o": {"entity": "e", "kind": "mmwave"}}}
         state = {}
         def read(t, marker, reported=None):
@@ -26,10 +26,29 @@ class TestPresence(TestCase):
         self.assertEqual(read(1920, "unavailable"), "unknown")
         self.assertEqual(read(2000, "off"), "unknown")
         self.assertEqual(read(4000, "off"), "unknown")
-        self.assertEqual(read(9000, "on", 0), "unknown")
         topology["sensors"]["o"]["kind"] = "pir"
+        self.assertEqual(read(9000, "on", 0), "unknown")
         for t in range(0, 2000, 60):
             self.assertEqual(read(t, "off"), "unknown")
+
+    def test_stateful_detectors_need_no_heartbeat_and_vacancy_restarts_after_gap(self):
+        for kind in ("mmwave", "combined"):
+            with self.subTest(kind=kind):
+                topology = {"zones": {"z": {"occupancy": ["o"]}},
+                            "sensors": {"o": {"entity": "e", "kind": kind}}}
+                memory = {}
+                def read(t, state, changed=0):
+                    row = {"state": state, "last_changed": iso(changed),
+                           "last_reported": iso(changed)}
+                    return presence("z", topology, {"e": row}, memory, t)
+                self.assertEqual(read(10 * 3600, "on"), "occupied")
+                for t in range(10 * 3600, 10 * 3600 + 1800, 60):
+                    self.assertEqual(read(t, "off"), "unknown")
+                self.assertEqual(read(10 * 3600 + 1800, "off"), "vacant")
+                self.assertEqual(read(10 * 3600 + 1860, "unavailable"), "unknown")
+                self.assertEqual(presence("z", topology, {}, memory, 10 * 3600 + 1870), "unknown")
+                self.assertEqual(read(10 * 3600 + 1920, "off"), "unknown")
+                self.assertEqual(read(10 * 3600 + 1930, "on"), "occupied")
 
     def test_fan_power_needs_contiguous_reports_after_switch(self):
         v = {"power_context": "meter", "adapter": {"power": 31, "from_power_s": 0}}
