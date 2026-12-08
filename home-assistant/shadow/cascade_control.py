@@ -644,7 +644,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                         if quiet_power(now, live[room], row, policy["lower_output_observe_seconds"], after=parked["off_at"]):
                             candidates.append((5, rank, room, "mode", "fan_only", "occupied_fan"))
                             reasons[room] = "occupied_fan"
-                elif mode == "fan_only" and occupancy[home] == "vacant":
+                elif mode == "fan_only" and occupancy[home] == "vacant" and low_cut is not None:
                     candidates.append((5, rank, room, "mode", "off", "vacant_fan_off"))
                     reasons[room] = "vacant_fan_off"
                 elif mode == "fan_only" and occupancy[home] == "occupied" and room in state.get("fan_restore", {}):
@@ -704,7 +704,9 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                 else:
                     reasons[room] = "ease_within_minimum_runtime"
             else:
-                to_fan = (fan_policy and off_purpose == "energy_off" and occupancy[home] != "vacant"
+                # Without an off reference, fan is the recoverable thermal exit.
+                to_fan = (fan_policy and off_purpose == "energy_off"
+                          and (occupancy[home] != "vacant" or low_cut is None)
                           and "fan_only" in adapter["modes"] and home not in uncertain)
                 candidates.append((0, rank, room, "mode", "fan_only" if to_fan else "off",
                                    "occupied_fan" if to_fan else off_purpose))
@@ -733,17 +735,11 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
 
         # Setback removes the need to maintain the center of the original
         # band. Do not change the thermostat setpoint or any reversal gates.
-        if (home in vacant_zones
-                and abs(local_zone["error"]) <= topology["vacant_tracking_band_c"] + TEMP_EPSILON):
-            if output[room] or quiet_power(now, live[room], row, policy["lower_output_observe_seconds"]):
-                stop_or_min_run_ease("vacant_setback_satisfied")
-            else:
-                reasons[room] = "wait_verified_output_or_off_proof"
-            continue
-
-        if effort == "off":
-            if output[room] or quiet_power(now, live[room], row, policy["lower_output_observe_seconds"]):
-                stop_or_min_run_ease("cascade_overrun_off")
+        setback_satisfied = (home in vacant_zones
+                             and abs(local_zone["error"]) <= topology["vacant_tracking_band_c"] + TEMP_EPSILON)
+        if setback_satisfied or effort == "off":
+            if comp_running or output[room] or quiet_power(now, live[room], row, policy["lower_output_observe_seconds"]):
+                stop_or_min_run_ease("vacant_setback_satisfied" if setback_satisfied else "cascade_overrun_off")
             else:
                 reasons[room] = "wait_verified_output_or_off_proof"
             continue
