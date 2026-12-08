@@ -195,3 +195,33 @@ class TestFanCycle(TestCase):
         state = self.c.run_cycle(bed=25.1)
         self.assertIn(("bedroom", "energy_off", "off"), self.c.commands(state))
         self.assertEqual(self.c.status("bedroom"), "vacant_setback_satisfied")
+
+
+    def test_unlearned_low_power_band_stops_cooling_in_fan_without_bypassing_hard_off(self):
+        self.enable_setback()
+        self.scene(bed=("cool", 24, 23.2, 20))
+        observe = self.h.observe
+
+        def without_model(room, **kwargs):
+            observe(room, **kwargs)
+            if room == "bedroom":
+                with self.h.db:
+                    self.h.db.execute(
+                        """UPDATE decisions SET value=json_set(value,'$.model',NULL,
+                        '$.reversal_low_cutoff',NULL,'$.power_evidence.bands.low',NULL) WHERE room=?""",
+                        (room,),
+                    )
+
+        with patch.object(self.h, "observe", side_effect=without_model):
+            # No independent sign of an active compressor, so leave the mode alone.
+            state = self.c.run_cycle(bed=23.2)
+            self.assertEqual(self.c.commands(state), [])
+            # A reliable compressor reading is sufficient to shed cooling, even
+            # while a restart from hard-off cannot yet be verified.
+            state = self.c.run_cycle(60, bed=23.2, powers={"bedroom": 190})
+            self.assertFalse(self.c.trace()["output_evidence"]["bedroom"])
+            self.assertEqual(self.c.commands(state), [("bedroom", "occupied_fan", "fan_only")])
+            for _ in range(6):
+                state = self.c.run_cycle(60, bed=23.2, powers={"bedroom": 20})
+            self.assertEqual(self.h.live["bedroom"]["adapter"]["mode"], "fan_only")
+            self.assertEqual(self.c.commands(state), [("bedroom", "occupied_fan", "fan_only")])
