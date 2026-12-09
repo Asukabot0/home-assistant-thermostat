@@ -197,7 +197,7 @@ class TestFanCycle(TestCase):
         self.assertEqual(self.c.status("bedroom"), "vacant_setback_satisfied")
 
 
-    def test_unlearned_low_power_band_stops_cooling_in_fan_without_bypassing_hard_off(self):
+    def test_unlearned_low_power_band_does_not_block_vacant_thermal_exit(self):
         self.enable_setback()
         self.scene(bed=("cool", 24, 23.2, 20))
         observe = self.h.observe
@@ -220,8 +220,8 @@ class TestFanCycle(TestCase):
             # while a restart from hard-off cannot yet be verified.
             state = self.c.run_cycle(60, bed=23.2, powers={"bedroom": 190})
             self.assertFalse(self.c.trace()["output_evidence"]["bedroom"])
-            self.assertEqual(self.c.commands(state), [("bedroom", "occupied_fan", "fan_only")])
+            self.assertEqual(self.c.commands(state), [("bedroom", "energy_off", "off")])
             for _ in range(6):
-                state = self.c.run_cycle(60, bed=23.2, powers={"bedroom": 20})
-            self.assertEqual(self.h.live["bedroom"]["adapter"]["mode"], "fan_only")
-            self.assertEqual(self.c.commands(state), [("bedroom", "occupied_fan", "fan_only")])
+                state = self.c.run_cycle(60, bed=23.2, powers={"bedroom": 1})
+            self.assertEqual(self.h.live["bedroom"]["adapter"]["mode"], "off")
+            self.assertEqual(self.c.commands(state), [("bedroom", "energy_off", "off")])

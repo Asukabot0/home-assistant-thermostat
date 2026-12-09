@@ -244,11 +244,11 @@ class CascadeControlTests(unittest.TestCase):
         self.run_cycle(60, bed=23.1, lounge=24.0, study=24.0, powers={"study": 140})
         state = self.run_cycle(360, bed=23.1, lounge=24.0, study=24.0, powers={"study": 140})
         self.assertEqual(self.commands(state), [("study", "cascade_handoff_off", "off")])
-        # Study adapter echoes off on next cycle, but power is STILL 140 W -> parked with handoff=True and bedroom MUST wait!
+        # The off echo is not proof: the compressor is still drawing 140 W.
         state = self.run_cycle(20, bed=23.1, lounge=24.0, study=24.0, powers={"study": 140}, low_s=0)
-        self.assertTrue(state["parked"]["study"].get("handoff"))
+        self.assertNotIn("study", state["parked"])
+        self.assertEqual(state["commands"][0]["status"], "accepted")
         self.assertEqual(len(state["commands"]), 1)
-        self.assertEqual(self.status("bedroom"), "wait_opposite_or_observation")
         # Once study drops to low power for lower_output_observe_seconds (180 s) AND both report post-stop -> bedroom starts!
         self.run_cycle(100, bed=23.1, lounge=24.0, study=24.0, powers={"study": 1}, low_s=100)
         state = self.run_cycle(120, bed=23.1, lounge=24.0, study=24.0, powers={"study": 1}, low_s=220)
@@ -345,33 +345,93 @@ class CascadeControlTests(unittest.TestCase):
         )
         self.assertIsNotNone(blocked)
 
-    def test_unconfirmed_influencing_command_blocks_cascade_strengthening(self):
-        self.scene(bed=("off", 25, 24.0, 1), lounge=("cool", 25, 24.8, 19), study=("off", 25, 24.0, 1))
-        # Study has an unconfirmed command and a held lock group -> influences office AND lounge (0.35).
+    def test_failed_command_from_study_does_not_block_living(self):
+        self.scene(lounge=("cool", 25, 24.8, 19))
         self.h.update_state(
-            holds={"study": "伴侣回报超时或与指令不一致，已暂停复发"},
+            holds={"study": "伴侣回报超时或与指令不一致，已暂停复发",
+                   "obsolete": "发令结果未写入，已暂停复发"},
             commands=[{
                 "room": "study", "kind": "mode", "value": "cool", "before": ["off", 25, "auto"],
                 "sent_at": self.h.now - 100, "status": "unconfirmed", "purpose": "energy_start",
                 "expected": ["cool"], "followup": {}, "physical_verified": False,
             }],
         )
-        self.run_cycle(bed=24.0, lounge=24.8, study=24.0, powers={"living": 19})
-        self.run_cycle(60, bed=24.0, lounge=24.8, study=24.0, powers={"living": 19})
-        state = self.run_cycle(360, bed=24.0, lounge=24.8, study=24.0, powers={"living": 19})
-        trace = self.trace()
-        self.assertIn("lounge", trace["uncertain_zones"])
-        # Running living AC must NOT ignite/boost while lounge is uncertain.
-        self.assertEqual([c for c in state["commands"] if c["room"] == "living"], [])
-        self.assertEqual(self.status("living"), "unconfirmed_influencing_equipment")
-        # Independent safety kernel final_gate also blocks strengthening directly.
-        readings = {r: pilot.room_advice(r, self.h.live[r]["signature"][0], offsets=self.h.live[r]["offsets"],
-                                         feedback=self.h.live[r], house_since=0) for r in self.rooms}
-        gate_reason = final_gate(
-            ("living", "temperature", 24, "cascade_ignite"), self.h.now, self.h.live, readings,
-            set(self.rooms), state, self.rooms, policy=pilot.POLICY, topology=self.topology, trace=trace,
-        )
-        self.assertEqual(gate_reason, "区域受未确认指令影响，暂停加码")
+        self.run_cycle(lounge=24.8)
+        self.run_cycle(60, lounge=24.8)
+        state = self.run_cycle(360, lounge=24.8)
+        self.assertNotIn("lounge", self.trace()["uncertain_zones"])
+        self.assertFalse(state["holds"])
+        self.assertTrue(any(a["room"] == "living" for a in state["commands"]))
+
+    def test_thermal_exit_retries_after_power_evidence_and_keeps_limit(self):
+        self.scene(study=("cool", 25, 22.9, 100))
+        self.run_cycle(study=22.9)
+        self.h.auto_echo = False
+        # First stop is accepted by HA but does not physically stop.
+        state = self.run_cycle(30, study=22.9)
+        self.assertEqual(self.commands(state), [("study", "energy_off", "off")])
+        state = self.run_cycle(181, study=22.9)
+        self.assertEqual(state["commands"][-1]["status"], "unconfirmed")
+        self.assertFalse(state["holds"])
+        self.assertEqual(len(state["commands"]), 1)
+        state = self.run_cycle(60, study=22.9)
+        self.assertEqual(self.commands(state)[-1], ("study", "relay_thermal_exit", "off"))
+        self.assertEqual(state["commands"][-1]["relay_attempt"], 2)
+        self.run_cycle(181, study=22.9)
+        state = self.run_cycle(120, study=22.9)
+        self.assertEqual(state["commands"][-1]["relay_attempt"], 3)
+        self.run_cycle(181, study=22.9)
+        state = self.run_cycle(480, study=22.9)
+        self.assertEqual(len(state["commands"]), 3)
+        self.assertEqual(self.status("study"), "本机重试已用尽，待核查设备")
+        self.audit.assert_any_call("relay_retry_exhausted", room="study", thermal_exit=True)
+
+    def test_pending_command_only_blocks_its_own_room(self):
+        self.scene(lounge=("cool", 25, 24.8, 19), study=("cool", 25, 24.0, 100))
+        self.run_cycle(lounge=24.8)
+        self.run_cycle(60, lounge=24.8)
+        self.h.update_state(commands=[{
+            "room": "study", "kind": "temperature", "value": 24, "before": ["cool", 25, "auto"],
+            "sent_at": self.h.now+350, "status": "accepted", "purpose": "cascade_ignite",
+            "expected": ["cool", 24, "auto"], "followup": {}, "physical_verified": False,
+        }])
+        state = self.run_cycle(360, lounge=24.8)
+        self.assertEqual(self.trace()["pending_rooms"], ["study"])
+        self.assertTrue(any(a["room"] == "living" for a in state["commands"]))
+
+    def test_optimistic_off_echo_keeps_retry_and_late_power_finishes(self):
+        self.scene(study=("cool", 25, 22.9, 100))
+        state = self.run_cycle(study=22.9)
+        self.assertEqual(self.commands(state), [("study", "energy_off", "off")])
+        state = self.run_cycle(20, study=22.9, powers={"study": 100})
+        self.assertEqual(state["commands"][-1]["status"], "accepted")
+        self.assertNotIn("study", state["parked"])
+        state = self.run_cycle(161, study=22.9, powers={"study": 100})
+        self.assertEqual(state["commands"][-1]["status"], "unconfirmed")
+        state = self.run_cycle(60, study=22.9, powers={"study": 100})
+        self.assertEqual(self.commands(state)[-1], ("study", "relay_thermal_exit", "off"))
+        state = self.run_cycle(60, study=22.9, powers={"study": 1})
+        self.assertEqual(state["commands"][-1]["status"], "proxy_echo")
+        self.assertTrue(state["commands"][-1]["physical_verified"])
+        self.assertEqual(state["parked"]["study"]["mode"], "cool")
+        self.assertNotIn("study", state["relay_faults"])
+
+    def test_migration_does_not_start_manually_stopped_room(self):
+        self.scene(study=("off", 25, 25.2, 1))
+        self.h.update_state(manual_off={"study": True},
+                            holds={"study": "伴侣回报超时或与指令不一致，已暂停复发"})
+        self.run_cycle(study=25.2)
+        self.run_cycle(60, study=25.2)
+        state = self.run_cycle(360, study=25.2)
+        self.assertEqual([a for a in state["commands"] if a["room"] == "study"], [])
+        self.assertTrue(state["manual_off"]["study"])
+
+    def test_quantized_zero_uses_only_meter_specific_stop_reference(self):
+        from service import reversal_low_cutoff
+        room = {"power": "meter", "verified_off_power": {"entity": "meter", "ceiling_w": 8}}
+        self.assertEqual(reversal_low_cutoff(room, 0), 8)
+        self.assertIsNone(reversal_low_cutoff(room, None))
+        self.assertIsNone(reversal_low_cutoff(dict(room, power="other"), 0))
 
 
 if __name__ == "__main__":
