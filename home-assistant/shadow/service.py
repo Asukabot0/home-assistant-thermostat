@@ -337,7 +337,11 @@ def reversal_low_cutoff(config, model_cutoff):
     if model_cutoff is None or not isinstance(reference, dict) or reference.get("entity") != config["power"]:
         return None
     ceiling = numeric(reference.get("ceiling_w"))
-    return min(ceiling, model_cutoff) if ceiling is not None and ceiling > 0 else None
+    if ceiling is None or ceiling <= 0:
+        return None
+    # A quantized zero cluster is not a boundary: only the separately
+    # configured meter-specific reference supplies a meaningful margin.
+    return min(ceiling, model_cutoff) if model_cutoff > 0 else ceiling
 
 
 def compressor_cutoff(config, policy=POLICY):

@@ -2,6 +2,23 @@
 from house_policy import ACTIVE, INDEPENDENT, POLICY, TEMP_EPSILON, recovering, temperature_change, whole_house_need
 from model import automatic_setpoint, increases_output, numeric, setpoint_bounds
 from pilot_gate import credible_output, current_power_evidence, eligible, high_overshoot, matching_feedback
+from service import POWER_REPORT_GAP_SECONDS, compressor_cutoff
+
+
+RELAY_RETRY_SECONDS = 60
+RELAY_MAX_ATTEMPTS = 3
+
+
+def relay_observation(values, fault, now):
+    adapter = values["adapter"]
+    watts = numeric(adapter.get("power"))
+    stamp = numeric(adapter.get("power_report_at"))
+    age = numeric(adapter.get("from_power_s"))
+    if stamp is None and age is not None:
+        stamp = now - age
+    return (watts if watts is not None and stamp is not None
+            and 0 <= watts <= 10000 and fault["sent_at"] < stamp <= now and now-stamp <= POWER_REPORT_GAP_SECONDS else None)
+
 
 
 def acknowledged(actions):
@@ -46,17 +63,41 @@ def final_gate(candidate, now, live, readings, connected, state, configurations,
     group = lock_group_for(room, topology)
     fan_policy = topology is not None and topology.get("occupied_fan", False)
     known_groups = {lock_group_for(r, topology) for r in live}
-    if any(key not in known_groups for key in state["holds"]):
+    independent = bool(trace and trace.get("independent_relay"))
+    exit_request = kind == "mode" and value in {"off", "fan_only"} and (
+        mode in ACTIVE or purpose == "relay_thermal_exit")
+    start_backoff = not independent or not exit_request and (
+        kind == "mode" and value in ACTIVE or kind == "temperature" and increases_output(mode, setpoint, value))
+    if not independent and any(key not in known_groups for key in state["holds"]):
         return "存在未归属当前锁组的暂停记录，已暂停发令"
     if (feedback["signature"][3] != "auto" or feedback["signature"][5:] != ("标准", False)
             or feedback["native_authorized"] is not False or group in state["holds"]
             or not shadow["witness"] == "matched" or not shadow["followup_complete"]
             or room in state["manual_holds"]
-            or (fan_policy and mode == "off" and state.get("manual_off", {}).get(room))
+            or ((fan_policy or independent) and mode == "off" and state.get("manual_off", {}).get(room))
             or now < state.get("external_overrides", {}).get(room, {}).get("until", 0)
-            or now < max(state.get("start_failures", {}).get(room, {}).get(k, 0) for k in ("retry_at", "hold_until"))
+            or (start_backoff and now < max(state.get("start_failures", {}).get(room, {}).get(k, 0)
+                                           for k in ("retry_at", "hold_until")))
             or list(feedback["signature"][:3]) != state["baselines"][room]):
         return "等待可信回报或人工恢复"
+    fault = state.get("relay_faults", {}).get(room) if independent else None
+    if purpose == "relay_thermal_exit" and (not fault or not fault["exit"] or kind != "mode" or value != "off"):
+        return "退出重试已失效"
+    if fault:
+        watts = relay_observation(feedback, fault, now)
+        if watts is None:
+            return "等待失败指令之后的独立功率上报"
+        if fault["exit"] and not exit_request:
+            return "先核验原冷热输出已退出"
+        if not exit_request and list(feedback["signature"][:3]) != fault["before"]:
+            return "失败后的设备状态已改变，不重放旧命令"
+        if fault["attempts"] >= RELAY_MAX_ATTEMPTS and (fault["exit"] or not exit_request):
+            return "本机重试已用尽，待核查设备"
+        if now < fault["at"] + RELAY_RETRY_SECONDS * 2**(fault["attempts"]-1):
+            return "等待本机重试退避"
+        if purpose == "relay_thermal_exit" and (watts < compressor_cutoff(configurations[room], policy) or
+                                                now-fault["before_mode_at"] < policy["min_run_seconds"]):
+            return "未确认退出需求或压缩机最短运行时间"
     if topology is None and (flag := matching_feedback(now, feedback, shadow["sample"], target, reversal=kind == "mode" and value != "off")):
         return flag
     if not current_power_evidence(now, feedback, shadow):
@@ -64,7 +105,7 @@ def final_gate(candidate, now, live, readings, connected, state, configurations,
     if topology is not None:
         home = topology["actuators"][room]["zone"]
         local = trace["zones"][home]
-        if local["paused"] or local["quality"] != "fresh" or local["target"] is None:
+        if local["paused"] or purpose != "relay_thermal_exit" and (local["quality"] != "fresh" or local["target"] is None):
             return "设备所在区域已暂停或观测失效"
         if kind == "temperature" and mode not in ACTIVE:
             return "当前模式不能调温"
@@ -100,6 +141,9 @@ def final_gate(candidate, now, live, readings, connected, state, configurations,
                             or DIRECTION[direction] * (local["target"] - local["measured"]) <= -TEMP_EPSILON):
                         return "区域需求或作用范围已变化"
                 modes = {unit: live[unit]["adapter"]["mode"] for unit in connected}
+                for unit, old_mode in trace.get("unverified_thermal_modes", {}).items():
+                    if modes.get(unit) in {"off", "fan_only"}:
+                        modes[unit] = old_mode
                 if any(not compatible_opposite(room, direction, unit, m, topology)
                        for unit, m in modes.items() if unit != room):
                     return "等待相反输出有序退出"
@@ -196,14 +240,16 @@ def final_gate(candidate, now, live, readings, connected, state, configurations,
             return "等待已确认的停机状态和压缩机低耗"
         return None
     if value == "off":
+        if independent and purpose == "relay_thermal_exit":
+            return None
         if fan_policy and mode == "fan_only":
             from presence_control import fan_quiet
             if (purpose not in {"vacant_fan_off", "fan_reversal_checkpoint"} or
                     not fan_quiet(now, feedback, shadow, configurations[room], policy,
                                   policy["lower_output_observe_seconds"], after=adapter["last_mode_change"])):
                 return "等待纯送风后的独立压缩机低耗证据"
-            return None if shadow.get("reversal_low_cutoff") is not None else "缺少可安全恢复的本地停机低耗参考"
-        if shadow.get("reversal_low_cutoff") is None:
+            return None if independent or shadow.get("reversal_low_cutoff") is not None else "缺少可安全恢复的本地停机低耗参考"
+        if not independent and shadow.get("reversal_low_cutoff") is None:
             return "缺少可安全恢复的本地停机低耗参考"
         if now - adapter["last_mode_change"] < policy["min_run_seconds"]:
             return "等待本机最短运行时间"

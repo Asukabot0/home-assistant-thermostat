@@ -156,6 +156,7 @@ PURPOSE_LABELS = {
     "cascade_boost": "串级功率内环 · 大偏差提速",
     "cascade_idle_ease": "串级外环 · 到温温和退档",
     "cascade_peer_ease": "串级协调 · 邻区风险减载",
+    "relay_thermal_exit": "回报异常 · 复核功率后重试停机",
     "cascade_handoff_off": "串级协调 · 反向设备停机让出",
     "handoff_reduce": "双向交接 · 对侧减载",
     "handoff_off": "双向交接 · 对侧停机",

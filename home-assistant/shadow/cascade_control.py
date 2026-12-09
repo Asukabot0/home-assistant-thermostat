@@ -467,10 +467,14 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
     output = {room: mode in ACTIVE and room in readings and credible_output(now, live[room], readings[room])
               for room, mode in modes.items()}
     control_ready = ready if control_ready is None else control_ready
+    interlock_modes = dict(modes)
+    for room, old_mode in trace.get("unverified_thermal_modes", {}).items():
+        if modes.get(room) in {"off", "fan_only"}:
+            interlock_modes[room] = old_mode
 
     known_groups = {unit["lock_group"] for unit in units.values()}
     orphan_hold = any(key not in known_groups for key in state["holds"])
-    uncertain = {zone for a in state["commands"] if a["status"] == "unconfirmed" and a["room"] in units
+    uncertain = set() if trace.get("independent_relay") else {zone for a in state["commands"] if a["status"] == "unconfirmed" and a["room"] in units
                  and (orphan_hold or units[a["room"]]["lock_group"] in state["holds"])
                  for zone in units[a["room"]]["influences"]}
 
@@ -618,7 +622,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
             cascade_trace[room] = {"effort": "off", "power_state": power_state, "compressor_running": False}
             desired = local_zone["direction"] if home in winners else None
             incompatible_peers = [
-                p for p, m in modes.items() if p != room and desired in ACTIVE
+                p for p, m in interlock_modes.items() if p != room and desired in ACTIVE
                 and not compatible_opposite(room, desired, p, m, topology)
             ]
             waiting_exit = bool(desired in ACTIVE and cascade_exit_wait(room, desired, now, live, readings, state, topology, policy, configurations))
@@ -644,7 +648,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
                         if quiet_power(now, live[room], row, policy["lower_output_observe_seconds"], after=parked["off_at"]):
                             candidates.append((5, rank, room, "mode", "fan_only", "occupied_fan"))
                             reasons[room] = "occupied_fan"
-                elif mode == "fan_only" and occupancy[home] == "vacant" and low_cut is not None:
+                elif mode == "fan_only" and occupancy[home] == "vacant" and (low_cut is not None or trace.get("independent_relay")):
                     candidates.append((5, rank, room, "mode", "off", "vacant_fan_off"))
                     reasons[room] = "vacant_fan_off"
                 elif mode == "fan_only" and occupancy[home] == "occupied" and room in state.get("fan_restore", {}):
@@ -706,7 +710,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
             else:
                 # Without an off reference, fan is the recoverable thermal exit.
                 to_fan = (fan_policy and off_purpose == "energy_off"
-                          and (occupancy[home] != "vacant" or low_cut is None)
+                          and (occupancy[home] != "vacant" or low_cut is None and not trace.get("independent_relay"))
                           and "fan_only" in adapter["modes"] and home not in uncertain)
                 candidates.append((0, rank, room, "mode", "fan_only" if to_fan else "off",
                                    "occupied_fan" if to_fan else off_purpose))
@@ -782,7 +786,7 @@ def coordinate(live, readings, ready, state, now, configurations, connected, top
 
         # Check incompatible opposite-mode peers, verified handoff exits, and unconfirmed commands before strengthening.
         opposite_running = [
-            p for p, m in modes.items() if p != room
+            p for p, m in interlock_modes.items() if p != room
             and not compatible_opposite(room, mode, p, m, topology)
         ]
         waiting_exit = cascade_exit_wait(room, mode, now, live, readings, state, topology, policy, configurations)

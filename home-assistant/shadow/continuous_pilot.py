@@ -16,7 +16,8 @@ from traceback import extract_tb
 from urllib.error import HTTPError
 
 from cadence import SHARED_ROOMS, save_receipt
-from house_dispatch import acknowledged, cancel_gentle, coordinate, final_gate, initial_safety_setting, public_gentle, recovery_initial
+from house_dispatch import (RELAY_MAX_ATTEMPTS, acknowledged, cancel_gentle, coordinate, final_gate,
+                            initial_safety_setting, public_gentle, recovery_initial, relay_observation)
 from house_policy import ACTIVE, INDEPENDENT, POLICY
 from heating_pilot import DATA_DIR, ha_client, publish
 from model import increases_output, numeric
@@ -46,6 +47,55 @@ RECONCILE_DEFAULTS = {"external_override_seconds": 3600, "start_verify_seconds":
                       "start_retry_limit": 2, "start_retry_backoff_seconds": 900, "start_failure_hold_seconds": 7200,
                       "start_failure_reset_seconds": 86400}
 RUNNING_WATTS_FLOOR = 30
+RELAY_HOLDS = frozenset({
+    "发令结果未写入，已暂停复发",
+    "伴侣回报超时或与指令不一致，已暂停复发",
+    "米家调用失败或未及时返回，已暂停复发",
+})
+
+
+def independent_relay(trial):
+    return not trial and TOPOLOGY is not None and POLICY.get("cascade_control", 0)
+
+
+def thermal_exit(action):
+    return (action["kind"] == "mode" and action["value"] in {"off", "fan_only"}
+            and action["before"][0] in ACTIVE)
+
+
+def note_relay_failure(state, action, now):
+    room = action["room"]
+    faults = state.setdefault("relay_faults", {})
+    previous = faults.get(room)
+    if previous and previous["sent_at"] == action["sent_at"]:
+        return
+    exit_action = thermal_exit(action) or action.get("purpose") == "relay_thermal_exit"
+    faults[room] = {
+        "at": now, "sent_at": action["sent_at"], "before": action["before"],
+        "before_mode_at": action.get("before_mode_at", now),
+        "thermal_mode": action.get("thermal_mode", action["before"][0]),
+        "wanted": action["value"] if action["kind"] == "mode" else None,
+        "exit": exit_action, "attempts": action.get("relay_attempt", 1),
+    }
+    _, batch = transition_for(state, room)
+    if batch and action.get("transaction") == batch["id"]:
+        batch["members"][room]["phase"] = "done"
+    if faults[room]["attempts"] >= RELAY_MAX_ATTEMPTS:
+        audit("relay_retry_exhausted", room=room, thermal_exit=exit_action)
+
+
+def migrate_relay_holds(state, live, now):
+    for key, reason in list(state["holds"].items()):
+        if reason not in RELAY_HOLDS:
+            continue
+        failed = next((a for a in reversed(state["commands"]) if a["status"] == "unconfirmed"
+                       and a["room"] in live and group(a["room"]) == key), None)
+        if failed:
+            note_relay_failure(state, failed, now)
+        # Old unknown-group relay artifacts are not operator pauses.
+        del state["holds"][key]
+        audit("legacy_relay_hold_migrated", group=key, room=failed["room"] if failed else None)
+
 
 
 def reconcile_setting(key):
@@ -228,7 +278,7 @@ def reconcile_report(state, room, values, now):
         prior = parked.get(room, {})
         park_from_report(state, room, values, previous[0] if previous[0] in ACTIVE else prior.get("mode", "off"),
                          prior.get("started_at") if previous[0] == "fan_only" else None)
-        if occupied_fan:
+        if occupied_fan or TOPOLOGY is not None and POLICY.get("cascade_control", 0):
             state.setdefault("manual_off", {})[room] = True
     else:
         state.get("manual_off", {}).pop(room, None)
@@ -254,7 +304,7 @@ def release_legacy_holds(state, live):
         audit("legacy_external_hold_released", room=room, previous=previous, reported=signature)
 
 
-def yielded(state, room, now):
+def yielded(state, room, now, *, check_start=True):
     """Return why a room temporarily yields control, expiring stale entries."""
     override = state.get("external_overrides", {}).get(room)
     if override is not None:
@@ -263,7 +313,7 @@ def yielded(state, room, now):
         del state["external_overrides"][room]
         audit("external_override_expired", room=room, reported=override["reported"])
     failure = state.get("start_failures", {}).get(room)
-    if failure is not None:
+    if check_start and failure is not None:
         if now < failure.get("hold_until", 0):
             return f"开机多次未生效，暂停重试至 {clock(failure['hold_until'])}"
         if now < failure.get("retry_at", 0):
@@ -277,6 +327,7 @@ def yielded(state, room, now):
 def settle(state, live, now, *, trial=True):
     """Check proxy echoes and collect observations without claiming physical verification."""
     holds = state["holds"]
+    independent = independent_relay(trial)
     for action in state["commands"]:
         room = action["room"]
         values = live[room]
@@ -285,24 +336,36 @@ def settle(state, live, now, *, trial=True):
         previous_status = action["status"]
         if action["status"] == "prepared":
             action["status"] = "unconfirmed"
-            holds[group(room)] = "发令结果未写入，已暂停复发"
+            if independent:
+                note_relay_failure(state, action, now)
+            else:
+                holds[group(room)] = "发令结果未写入，已暂停复发"
         elif action["status"] == "accepted":
             mode, setpoint, _ = signature
             echoed = (signature == tuple(action["expected"]) if action["kind"] == "temperature" else
                       mode == action["before"][0] and signature[2] == action["value"] if action["kind"] == "fan" else
                       mode == action["value"] and (mode in {"off", "fan_only"} or numeric(setpoint) is not None and 16 <= setpoint <= 30))
-            if echoed and action["sent_at"]-1 <= values["adapter"]["updated_at"] <= action["sent_at"]+ECHO_TIMEOUT:
-                action.update(status="proxy_echo", proxy_at=values["adapter"]["updated_at"])
+            check_exit = independent and (thermal_exit(action) or action["purpose"] == "relay_thermal_exit")
+            watts = relay_observation(values, action, now) if check_exit else None
+            exit_verified = not check_exit or watts is not None and watts < running_watts(room)
+            if (echoed and exit_verified
+                    and (action["sent_at"]-1 <= values["adapter"]["updated_at"] <= action["sent_at"]+ECHO_TIMEOUT
+                         or check_exit and mode == action["before"][0])):
+                state.get("relay_faults", {}).pop(room, None)
+                if check_exit:
+                    action["physical_verified"] = True
+                action.update(status="proxy_echo", proxy_at=(
+                    max(action["sent_at"], values["adapter"]["updated_at"]) if check_exit else values["adapter"]["updated_at"]))
                 state["baselines"][room] = list(signature)
                 if TOPOLOGY is None and action["kind"] == "temperature" and action.get("target_at_send") is not None and mode in ACTIVE:
                     state.setdefault("last_mode_setting", {}).setdefault(room, {})[mode] = {
                         "target": action["target_at_send"], "value": setpoint, "at": action["proxy_at"]}
-                if action["purpose"] in {"energy_off", "handoff_off", "cascade_handoff_off"}:
+                if action["purpose"] in {"energy_off", "handoff_off", "cascade_handoff_off", "relay_thermal_exit"}:
                     if TOPOLOGY is None and action.get("target_at_send") is not None and numeric(action["before"][1]) is not None:
                         state.setdefault("last_mode_setting", {}).setdefault(room, {})[action["before"][0]] = {
                             "target": action["target_at_send"], "value": action["before"][1], "at": action["proxy_at"]}
                     state.setdefault("parked", {})[room] = {"off_at": action["proxy_at"],
-                        "mode": action["before"][0], "started_at": action["before_mode_at"]}
+                        "mode": action.get("thermal_mode", action["before"][0]), "started_at": action["before_mode_at"]}
                     if action["purpose"] in {"handoff_off", "cascade_handoff_off"}:
                         state["parked"][room]["handoff"] = True
                 elif action["purpose"] in {"occupied_fan", "vacant_fan_off", "fan_reversal_checkpoint"}:
@@ -338,7 +401,10 @@ def settle(state, live, now, *, trial=True):
             elif age >= ECHO_TIMEOUT or (signature not in (tuple(action["before"]), (None, None, None))
                                          and mode not in {"unavailable", "unknown"} and not echoed):
                 action["status"] = "unconfirmed"
-                holds[group(room)] = "伴侣回报超时或与指令不一致，已暂停复发"
+                if independent:
+                    note_relay_failure(state, action, now)
+                else:
+                    holds[group(room)] = "伴侣回报超时或与指令不一致，已暂停复发"
         if previous_status != action["status"]:
             audit("receipt", room=room, command_at=action["sent_at"], status=action["status"], http=action.get("http"))
         if action["status"] == "proxy_echo":
@@ -400,11 +466,44 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
     if TOPOLOGY is not None:
         state.pop("gentle", None)
     release_legacy_holds(state, live)
+    independent = independent_relay(trial)
+    if independent:
+        migrate_relay_holds(state, live, now)
+    faults = state.get("relay_faults", {}) if independent else {}
     for room, values in live.items():
         mode, setpoint, fan = values["signature"][:3]
         if (room not in pending and mode not in {"unavailable", "unknown"}
-                and [mode, setpoint, fan] != state["baselines"][room]):
-            reconcile_report(state, room, values, now)
+                and ([mode, setpoint, fan] != state["baselines"][room]
+                     or (faults.get(room, {}).get("exit") and mode in {"off", "fan_only"}))):
+            fault = faults.get(room)
+            if fault and fault["wanted"] == "fan_only" and mode in ACTIVE:
+                changed = values["adapter"]["last_mode_change"]
+                if fault["sent_at"] <= changed <= fault["sent_at"] + ECHO_TIMEOUT:
+                    # A fan request can wrongly start a thermal mode. Reconcile
+                    # that as a failed exit, not an unexplained manual override.
+                    fault.update(exit=True, thermal_mode=mode, before_mode_at=changed)
+                    state["baselines"][room] = [mode, setpoint, fan]
+                    continue
+            # Echo of an unresolved exit can be optimistic: it is not a manual-off event.
+            if fault and fault["exit"] and mode in {"off", "fan_only"}:
+                watts = relay_observation(values, fault, now)
+                state["baselines"][room] = [mode, setpoint, fan]
+                if watts is not None and watts < running_watts(room):
+                    faults.pop(room)
+                    park_from_report(state, room, values, fault["thermal_mode"], fault["before_mode_at"])
+            else:
+                reconcile_report(state, room, values, now)
+    for room, fault in list(faults.items()):
+        values = live[room]
+        if fault["exit"] or relay_observation(values, fault, now) is None:
+            continue
+        if (list(values["signature"][:3]) != fault["before"]
+                and values["signature"][0] not in {"unknown", "unavailable"}
+                or fault["attempts"] >= RELAY_MAX_ATTEMPTS
+                and now - fault["at"] >= reconcile_setting("start_failure_hold_seconds")):
+            # Replan from the reconciled actual state; manual-off and external
+            # override policy stay in effect. Never replay the failed command.
+            del faults[room]
     echoes = acknowledged(state["commands"])
     details, ready, members = {}, {}, {}
     known_groups = active_lock_groups(live)
@@ -433,16 +532,16 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
                 and all(member["phase"] == "done" for member in member_rooms.values())):
             del transitions[key]
     orphan_reason = (f"存在未归属当前锁组的暂停记录（{'、'.join(sorted(orphan_holds))}），请核对后清理或启用新许可"
-                     if orphan_holds else None)
+                     if orphan_holds and not independent else None)
     for room, values in live.items():
         mode, setpoint, fan, requested, target, preset, native_on = values["signature"]
         power = numeric(values["adapter"]["power"])
-        yielding = yielded(state, room, now)
+        yielding = yielded(state, room, now, check_start=not independent or mode not in ACTIVE)
         fan_policy = TOPOLOGY is not None and TOPOLOGY.get("occupied_fan")
         if fan_policy and mode == "fan_only" and room not in pending and room not in parked:
             park_from_report(state, room, values, "off")
         hold = (state["holds"].get(group(room)) or orphan_reason or manual.get(room) or yielding or
-                ("手动关机，等待人工重新开机" if fan_policy and mode == "off" and state.get("manual_off", {}).get(room) else None))
+                ("手动关机，等待人工重新开机" if (fan_policy or independent) and mode == "off" and state.get("manual_off", {}).get(room) else None))
         ready[room] = (room in connected and not hold and room not in pending
                        and requested == "auto" and preset == "标准" and native_on is False
                        and values["native_authorized"] is False and power is not None and 0 <= power <= 10000
@@ -456,7 +555,7 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
                          "temperature_report_at": values.get("temperature_report_at"),
                          "status": hold or ("手动隔离" if room in isolated else
                                             "等待自动状态和有效数据" if not ready[room] else "等待全屋分配")}
-    if pending:
+    if pending and not independent:
         if plan := state.get("gentle"):
             zone, unit = plan["zone"], plan["unit"]
             if any(r not in connected or r in manual or group(r) in state["holds"]
@@ -470,6 +569,10 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
         for room in pending:
             details[room]["status"] = "等待米家指令回报"
         return details, None
+    if pending:
+        trace["pending_rooms"] = sorted(pending)
+        for room in pending:
+            details[room]["status"] = "等待本机指令回报"
     last_control = max((a["proxy_at"] for a in echoes if a["room"] in connected), default=0)
     references = set(INDEPENDENT) & connected
     readings = {}
@@ -497,6 +600,21 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
                                  power_bands=proof.get("bands"), power_evidence_at=proof.get("last_report"))
 
     def allocate(available, record, *, acquire_gentle=True):
+        record["independent_relay"] = independent
+        if independent:
+            # A known opposite output remains an interlock even while the
+            # proxy reports off. Same-direction peers do not share this lock.
+            directions = {room: fault["thermal_mode"] if fault["exit"] else fault["wanted"]
+                          for room, fault in faults.items()}
+            for a in state["commands"]:
+                if a["status"] not in {"prepared", "accepted"} or a["kind"] != "mode":
+                    continue
+                if thermal_exit(a) or a["purpose"] == "relay_thermal_exit":
+                    directions[a["room"]] = a.get("thermal_mode", a["before"][0])
+                elif a["value"] in ACTIVE:
+                    directions[a["room"]] = a["value"]
+            record["unverified_thermal_modes"] = {room: mode for room, mode in directions.items()
+                                                   if mode in ACTIVE}
         if TOPOLOGY is not None:
             if POLICY.get("cascade_control", 0):
                 return cascade_control.coordinate(live, readings, available, state, now, ROOMS, connected,
@@ -587,6 +705,8 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
         detail["house_need"] = need
         if room in reasons:
             detail["status"] = reasons[room]
+        if (fault := faults.get(room)) and fault["attempts"] >= RELAY_MAX_ATTEMPTS:
+            detail["status"] = "本机重试已用尽，待核查设备"
         if TOPOLOGY is not None:
             zone = trace["zones"][TOPOLOGY["actuators"][room]["zone"]]
             detail.update(zone=zone["key"], zone_intent=zone["intent"], zone_reason=zone["reason"],
@@ -662,6 +782,18 @@ def assess(live, state, now, advise_room=room_advice, *, trial=True, isolated=()
             candidates.append((-1, (0, 0), room, "temperature", initial, "reversal_initial"))
     if plan := state.get("gentle"):
         trace["gentle"]["allocation_reason"] = details[plan["unit"]]["status"]
+    if independent:
+        for room, fault in faults.items():
+            feedback = live[room]
+            sig = feedback["signature"]
+            if (room not in connected or room in pending or room not in readings or not fault["exit"]
+                    or sig[0] not in {*ACTIVE, "off", "fan_only"} or sig[3] != "auto" or sig[5:] != ("标准", False)
+                    or feedback["native_authorized"] is not False):
+                continue
+            watts = relay_observation(live[room], fault, now)
+            if (watts is not None and watts >= running_watts(room)
+                    and now - fault["before_mode_at"] >= POLICY["min_run_seconds"]):
+                candidates.append((-2, (room,), room, "mode", "off", "relay_thermal_exit"))
     trace["candidates"] = [item[2:] for item in sorted(candidates)]
     trace["rejections"] = []
     for priority, ranking, *action in sorted(candidates):
@@ -738,6 +870,8 @@ def cycle(call):
     now = time()
     settle(state, live, now, trial=trial)
     if not trial:
+        if independent_relay(trial):
+            migrate_relay_holds(state, live, now)
         archive_actions(path, state, now)
     settled = encode(state)
     if before != settled:
@@ -795,6 +929,13 @@ def cycle(call):
     if ((plan := state.get("gentle")) and room == plan["unit"]
             and purpose in {"energy_start", "gentle_temperature", "reversal_initial"}):
         action["gentle"] = public_gentle(plan)
+    fault = state.get("relay_faults", {}).get(room)
+    if fault and independent_relay(trial):
+        same_lane = fault["exit"] == (thermal_exit(action) or purpose == "relay_thermal_exit")
+        action["relay_attempt"] = fault["attempts"] + 1 if same_lane else 1
+        if purpose == "relay_thermal_exit":
+            action["before_mode_at"] = fault["before_mode_at"]
+            action["thermal_mode"] = fault["thermal_mode"]
     state["commands"].append(action)
     put_state(path, state)
     if read_permit(time()) != permit or time() >= end-20:
@@ -822,7 +963,10 @@ def cycle(call):
     received = time()
     action["relay_at"] = received
     if action["status"] != "accepted":
-        state["holds"][group(room)] = "米家调用失败或未及时返回，已暂停复发"
+        if independent_relay(trial):
+            note_relay_failure(state, action, received)
+        else:
+            state["holds"][group(room)] = "米家调用失败或未及时返回，已暂停复发"
     put_state(path, state)
     save_receipt(DATA_DIR, room, sent, action["status"], received, purpose=purpose)
     audit("relay", room=room, command_at=sent, status=action["status"], http=action.get("http"))
